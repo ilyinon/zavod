@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"reviewloop/internal/contract"
 )
@@ -21,11 +22,18 @@ type AgentMetrics struct {
 	Unique       int      `json:"unique_confirmed"`
 }
 type RunMetrics struct {
-	Diff       *contract.DiffStats      `json:"diff,omitempty"`
-	PlanRounds int                      `json:"plan_rounds"`
-	CodeRounds int                      `json:"code_rounds"`
-	Total      AgentMetrics             `json:"total"`
-	Roles      map[string]*AgentMetrics `json:"roles"`
+	AutonomousComplete bool                     `json:"autonomous_complete"`
+	FirstPass          bool                     `json:"first_pass"`
+	Reopened           int                      `json:"reopened"`
+	NoProgress         int                      `json:"no_progress"`
+	Interventions      int                      `json:"interventions"`
+	Clock              contract.Clock           `json:"clock"`
+	ElapsedMS          *int64                   `json:"time_to_verified_ms,omitempty"`
+	Diff               *contract.DiffStats      `json:"diff,omitempty"`
+	PlanRounds         int                      `json:"plan_rounds"`
+	CodeRounds         int                      `json:"code_rounds"`
+	Total              AgentMetrics             `json:"total"`
+	Roles              map[string]*AgentMetrics `json:"roles"`
 }
 
 func recordOutcomes(ctx context.Context, tx *sql.Tx, r contract.Run) error {
@@ -89,6 +97,19 @@ func (s *Store) Metrics(ctx context.Context, id string) (RunMetrics, error) {
 	}
 	out.PlanRounds = r.Budgets["plan_rounds"].Consumed
 	out.CodeRounds = r.Budgets["code_rounds"].Consumed
+	out.Clock = r.Clock.At(time.Now().UnixMilli())
+	out.NoProgress = r.NoProgress
+	out.Interventions = r.Interventions
+	done := r.Status == "verified_local" || r.Status == "already_fixed" || r.Status == "delivered"
+	out.AutonomousComplete = done && r.Interventions == 0
+	out.FirstPass = done && out.CodeRounds == 1 && out.PlanRounds <= 1 && r.Budgets["check_cycles"].Consumed == 1
+	if start, err := time.Parse(time.RFC3339Nano, r.CreatedAt); err == nil && done {
+		if end, err := time.Parse(time.RFC3339Nano, r.VerifiedAt); err == nil {
+			elapsed := end.Sub(start).Milliseconds()
+			out.ElapsedMS = &elapsed
+		}
+	}
+	out.Reopened = r.Reopened
 	if r.DiffStats != nil && r.DiffStats.SHA == r.CandidateSHA {
 		out.Diff = r.DiffStats
 	}
@@ -112,6 +133,9 @@ func (s *Store) Metrics(ctx context.Context, id string) (RunMetrics, error) {
 			out.Roles[j.Role] = &AgentMetrics{}
 		}
 		price := r.Profile.Models[j.Role].Pricing
+		if j.UsedModel != nil {
+			price = j.UsedModel.Pricing
+		}
 		out.Roles[j.Role].add(j, price)
 		out.Total.add(j, price)
 	}

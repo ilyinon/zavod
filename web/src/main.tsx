@@ -53,12 +53,16 @@ const actionLabels: Record<string, string> = {
   accept: "Подтвердить критерий",
 };
 const budgetLabels: Record<string, string> = {
+  wall_seconds: "Общее время, с",
+  active_seconds: "Активное время, с",
+  ci_repairs: "Исправления CI",
+  cost_cents: "Стоимость, центы США",
   plan_rounds: "План",
   code_rounds: "Ревью кода",
   check_cycles: "Проверки",
   provider_attempts: "Попытки модели",
 };
-const runBudgetKeys = ["plan_rounds", "check_cycles", "code_rounds"];
+const runBudgetKeys = ["plan_rounds", "check_cycles", "code_rounds", "wall_seconds", "active_seconds", "ci_repairs", "cost_cents"];
 const tabs = [
   "Граф",
   "План",
@@ -687,7 +691,7 @@ function NewRun({ onCreated }: { onCreated: (id: string) => void }) {
       )}
       <ReviewModeField />
       <label className="checkbox">
-        <input name="bugfix" type="checkbox" /> Исправление ошибки · начать с регрессионного теста
+        <input name="bugfix" type="checkbox" /> Исправление ошибки · начать с регрессионного теста (нужен regression_image)
       </label>
       <label className="checkbox">
         <input name="publish" type="checkbox" /> Разрешить публикацию MR через

@@ -122,6 +122,7 @@ type Usage struct {
 	Missing int   `json:"missing_turns"`
 }
 type Job struct {
+	UsedModel    *Model `json:"used_model,omitempty"`
 	Usage        *Usage `json:"usage,omitempty"`
 	ID           string `json:"id"`
 	RunID        string `json:"run_id"`
@@ -207,60 +208,115 @@ type DiffStats struct {
 	Binary    int    `json:"binary_files"`
 }
 
+type Resolution struct {
+	Finding     Finding  `json:"finding"`
+	Decision    Decision `json:"decision"`
+	Stage       string   `json:"stage"`
+	FirstTarget string   `json:"first_target"`
+	LastTarget  string   `json:"last_target"`
+	Evidence    string   `json:"artifact_id"`
+	Status      string   `json:"status"`
+}
+
+func (v Resolution) Pending() bool { return v.Status == "open" || v.Status == "fix_attempted" }
+
+type Clock struct {
+	Active int64  `json:"active_ms"`
+	CI     int64  `json:"ci_ms"`
+	Human  int64  `json:"human_ms"`
+	Queue  int64  `json:"queue_ms"`
+	Since  int64  `json:"since_ms"`
+	State  string `json:"state"`
+}
+
+func (c Clock) At(now int64) Clock {
+	if c.Since > 0 {
+		elapsed := max(int64(0), now-c.Since)
+		switch c.State {
+		case "active":
+			c.Active += elapsed
+		case "human":
+			c.Human += elapsed
+		case "ci":
+			c.CI += elapsed
+		case "queue":
+			c.Queue += elapsed
+		}
+	}
+	c.Since = now
+	return c
+}
+
+type Sync struct {
+	Base      string `json:"base"`
+	Candidate string `json:"candidate"`
+}
 type Run struct {
-	DiffStats             *DiffStats        `json:"diff_stats,omitempty"`
-	Bugfix                bool              `json:"bugfix,omitempty"`
-	FeedbackSource        string            `json:"feedback_source,omitempty"`
-	AuthorArtifact        string            `json:"author_artifact,omitempty"`
-	RecheckPlan           bool              `json:"recheck_plan,omitempty"`
-	Documents             []Document        `json:"documents,omitempty"`
-	Notes                 []Note            `json:"review_notes,omitempty"`
-	NextPoll              int64             `json:"next_poll_at_ms,omitempty"`
-	Backoff               int               `json:"ci_backoff_seconds,omitempty"`
-	CIRepairs             int               `json:"ci_repairs,omitempty"`
-	PlannerArtifact       string            `json:"planner_artifact,omitempty"`
-	Route                 string            `json:"effective_route,omitempty"`
-	Probes                []Probe           `json:"probes,omitempty"`
-	RefreshOnly           bool              `json:"refresh_only,omitempty"`
-	LastCIFailure         string            `json:"last_ci_failure,omitempty"`
-	CIDeadline            int64             `json:"ci_deadline_ms,omitempty"`
-	ID                    string            `json:"id"`
-	Key                   string            `json:"key"`
-	Repo                  string            `json:"repo"`
-	Branch                string            `json:"branch"`
-	BaseSHA               string            `json:"base_sha"`
-	CandidateSHA          string            `json:"candidate_sha"`
-	Task                  string            `json:"task_text"`
-	ReviewMode            ReviewMode        `json:"review_mode,omitempty"`
-	Profile               Profile           `json:"profile"`
-	Phase                 string            `json:"phase"`
-	Status                string            `json:"status"`
-	Revision              int64             `json:"revision"`
-	InputVersion          string            `json:"input_version"`
-	InputArtifacts        []string          `json:"input_artifacts"`
-	Budgets               map[string]Budget `json:"budgets"`
-	Gates                 map[string]Gate   `json:"gates"`
-	Stop                  *Stop             `json:"stop"`
-	AllowedActions        []string          `json:"allowed_actions"`
-	Plan                  string            `json:"plan"`
-	PlanVersion           string            `json:"plan_version"`
-	Feedback              string            `json:"feedback"`
-	Findings              []Finding         `json:"findings"`
-	Decisions             []Decision        `json:"decisions"`
-	CheckRetainedChanges  bool              `json:"check_retained_changes,omitempty"`
-	CheckFailure          string            `json:"check_failure,omitempty"`
-	LastReviewFingerprint string            `json:"last_review_fingerprint,omitempty"`
-	UnchangedReviews      int               `json:"unchanged_reviews"`
-	PlanRound             int               `json:"plan_round"`
-	CodeRound             int               `json:"code_round"`
-	CheckCycle            int               `json:"check_cycle"`
-	Publish               bool              `json:"publish"`
-	Publication           *Publication      `json:"publication"`
-	BatchID               string            `json:"batch_id,omitempty"`
-	Resources             []string          `json:"resources"`
-	Isolated              bool              `json:"isolated"`
-	CreatedAt             string            `json:"created_at"`
-	UpdatedAt             string            `json:"updated_at"`
+	Sync                  *Sync                 `json:"target_sync,omitempty"`
+	Revisions             int                   `json:"input_revisions,omitempty"`
+	Clock                 Clock                 `json:"clock"`
+	Interventions         int                   `json:"interventions,omitempty"`
+	Reopened              int                   `json:"reopened,omitempty"`
+	NoProgress            int                   `json:"no_progress,omitempty"`
+	InfraRetries          int                   `json:"infra_retries,omitempty"`
+	CIProblem             string                `json:"ci_problem,omitempty"`
+	CIObservations        int                   `json:"ci_observations,omitempty"`
+	RegressionProof       string                `json:"regression_proof,omitempty"`
+	Ledger                map[string]Resolution `json:"finding_ledger,omitempty"`
+	DiffStats             *DiffStats            `json:"diff_stats,omitempty"`
+	Bugfix                bool                  `json:"bugfix,omitempty"`
+	FeedbackSource        string                `json:"feedback_source,omitempty"`
+	AuthorArtifact        string                `json:"author_artifact,omitempty"`
+	RecheckPlan           bool                  `json:"recheck_plan,omitempty"`
+	Documents             []Document            `json:"documents,omitempty"`
+	Notes                 []Note                `json:"review_notes,omitempty"`
+	NextPoll              int64                 `json:"next_poll_at_ms,omitempty"`
+	Backoff               int                   `json:"ci_backoff_seconds,omitempty"`
+	CIRepairs             int                   `json:"ci_repairs,omitempty"`
+	PlannerArtifact       string                `json:"planner_artifact,omitempty"`
+	Route                 string                `json:"effective_route,omitempty"`
+	Probes                []Probe               `json:"probes,omitempty"`
+	RefreshOnly           bool                  `json:"refresh_only,omitempty"`
+	LastCIFailure         string                `json:"last_ci_failure,omitempty"`
+	CIDeadline            int64                 `json:"ci_deadline_ms,omitempty"`
+	ID                    string                `json:"id"`
+	Key                   string                `json:"key"`
+	Repo                  string                `json:"repo"`
+	Branch                string                `json:"branch"`
+	BaseSHA               string                `json:"base_sha"`
+	CandidateSHA          string                `json:"candidate_sha"`
+	Task                  string                `json:"task_text"`
+	ReviewMode            ReviewMode            `json:"review_mode,omitempty"`
+	Profile               Profile               `json:"profile"`
+	Phase                 string                `json:"phase"`
+	Status                string                `json:"status"`
+	Revision              int64                 `json:"revision"`
+	InputVersion          string                `json:"input_version"`
+	InputArtifacts        []string              `json:"input_artifacts"`
+	Budgets               map[string]Budget     `json:"budgets"`
+	Gates                 map[string]Gate       `json:"gates"`
+	Stop                  *Stop                 `json:"stop"`
+	AllowedActions        []string              `json:"allowed_actions"`
+	Plan                  string                `json:"plan"`
+	PlanVersion           string                `json:"plan_version"`
+	Feedback              string                `json:"feedback"`
+	Findings              []Finding             `json:"findings"`
+	Decisions             []Decision            `json:"decisions"`
+	CheckRetainedChanges  bool                  `json:"check_retained_changes,omitempty"`
+	CheckFailure          string                `json:"check_failure,omitempty"`
+	LastReviewFingerprint string                `json:"last_review_fingerprint,omitempty"`
+	UnchangedReviews      int                   `json:"unchanged_reviews"`
+	PlanRound             int                   `json:"plan_round"`
+	CodeRound             int                   `json:"code_round"`
+	CheckCycle            int                   `json:"check_cycle"`
+	Publish               bool                  `json:"publish"`
+	Publication           *Publication          `json:"publication"`
+	BatchID               string                `json:"batch_id,omitempty"`
+	Resources             []string              `json:"resources"`
+	Isolated              bool                  `json:"isolated"`
+	VerifiedAt            string                `json:"verified_at,omitempty"`
+	CreatedAt             string                `json:"created_at"`
+	UpdatedAt             string                `json:"updated_at"`
 }
 
 func (r *Run) Actions() {
@@ -281,7 +337,7 @@ func (r *Run) Actions() {
 		}
 		if r.Stop != nil && r.Stop.Category == "clarification_required" {
 			r.AllowedActions = []string{"answer", "cancel"}
-			if r.Phase == "implement" {
+			if r.Phase == "implement" && (!r.Bugfix || r.RegressionProof != "") {
 				r.AllowedActions = append([]string{"check_changes"}, r.AllowedActions...)
 			}
 		}
@@ -333,6 +389,8 @@ type Action struct {
 		Criterion   string            `json:"criterion,omitempty"`
 		Candidate   string            `json:"candidate_sha,omitempty"`
 		Reason      string            `json:"reason,omitempty"`
+		MemoryPaths []string          `json:"memory_paths,omitempty"`
+		MemoryKind  string            `json:"memory_kind,omitempty"`
 		Text        string            `json:"text,omitempty"`
 		SourceLabel string            `json:"source_label,omitempty"`
 		Budget      string            `json:"budget,omitempty"`

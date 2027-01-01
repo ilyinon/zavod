@@ -124,7 +124,7 @@ func TestScopesAndFailureClasses(t *testing.T) {
 		status, want string
 	}{
 		{contract.JobScope{ProjectID: 42, BridgePath: []string{}}, "success", "passed"},
-		{contract.JobScope{ProjectID: 43, BridgePath: []string{"next"}}, "success", "infra_failure"},
+		{contract.JobScope{ProjectID: 43, BridgePath: []string{"next"}}, "success", "runner_unavailable"},
 		{contract.JobScope{ProjectID: 42}, "canceled", "cancelled"},
 		{contract.JobScope{ProjectID: 43, BridgePath: []string{"wrong"}}, "success", "pending"},
 	} {

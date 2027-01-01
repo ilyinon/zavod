@@ -18,6 +18,7 @@ import (
 // Only a named failing assertion is reproduction evidence. Compilation,
 // infrastructure failures and passing probes never disprove a finding.
 type probeReport struct {
+	BaseSHA        string `json:"base_sha,omitempty"`
 	FindingID      string `json:"finding_id"`
 	Source         string `json:"source"`
 	Package        string `json:"package"`
@@ -110,7 +111,7 @@ func (e *Engine) recheck(ctx context.Context, r contract.Run) ([]string, error) 
 			return nil, err
 		}
 		var report probeReport
-		if a.RunID != r.ID || a.Kind != "regression_result" || json.Unmarshal(data, &report) != nil || report.Head.State != "failed" || report.FindingID != probe.FindingID {
+		if a.RunID != r.ID || a.Kind != "regression_result" || json.Unmarshal(data, &report) != nil || (report.Head.State != "failed" && !(probe.Artifact == r.RegressionProof && report.BaseSHA == r.BaseSHA && report.Base.State == "failed")) || report.FindingID != probe.FindingID {
 			return nil, contract.Fail("evidence_stale", "неверный артефакт теста")
 		}
 		res, err := regression.Execute(ctx, r.Profile.RegressionImage, filepath.Join(root, "head"), report.Package, report.Source)

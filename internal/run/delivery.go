@@ -3,12 +3,48 @@ package run
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	"reviewloop/internal/contract"
 )
 
+func ciProblem(p *contract.Publication) (string, string) {
+	if p == nil || (p.Status != "success" && p.Status != "manual") {
+		return "", ""
+	}
+	var names []string
+	for k := range p.Jobs {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	for _, k := range names {
+		state := p.Jobs[k]
+		if p.Status == "manual" && state != "manual" {
+			continue
+		}
+		kind := map[string]string{"manual": "ci_manual_required", "missing": "ci_required_job_missing", "skipped": "ci_required_job_skipped"}[state]
+		if kind != "" {
+			return fmt.Sprintf("pipeline %d job %s is %s", p.PipelineID, k, state), kind
+		}
+	}
+	return "", ""
+}
+
+// Reobserve state after a runner fault, never replay arbitrary pipeline jobs.
+func (e *Engine) retryInfrastructure(ctx context.Context, r contract.Run) error {
+	return e.update(ctx, r, func(cur *contract.Run) error {
+		cur.InfraRetries++
+		cur.NextPoll = time.Now().Add(time.Duration(1<<min(5, cur.InfraRetries)) * time.Second).UnixMilli()
+		if cur.CIDeadline != 0 {
+			cur.NextPoll = min(cur.CIDeadline, cur.NextPoll)
+		}
+		cur.Status = "queued"
+		return nil
+	})
+}
 func (e *Engine) ChecksCurrent(r contract.Run) bool {
 	gate, ok := r.Gates["checks"]
 	return ok && gate.SHA == r.CandidateSHA && gate.Target == contract.Digest([]string{r.CandidateSHA, e.environment(r)})
@@ -57,7 +93,7 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 	timeout := contract.Fail("ci_timeout", "Истёк период ожидания CI. Resume продолжит наблюдение")
 	verify := r.Phase == "verify_delivery"
 	if verify {
-		if err := checkSources(poll, r); err != nil {
+		if changed, err := e.refreshInputs(poll, r); changed || err != nil {
 			if ctx.Err() == nil && poll.Err() != nil {
 				return timeout
 			}
@@ -82,6 +118,10 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 		return timeout
 	}
 	delay := 5 * time.Second
+	problem, reason := ciProblem(r.Publication)
+	if !ready && err == nil && problem != "" && r.CIProblem == problem && r.CIObservations >= 2 {
+		return contract.Fail(reason, problem)
+	}
 	if err != nil {
 		var failure *contract.Error
 		if errors.As(err, &failure) && failure.Code == "ci_failed" {
@@ -90,8 +130,8 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 				if cur.LastCIFailure == signature {
 					return contract.Fail("ci_repeated", "Same CI failure on unchanged SHA")
 				}
-				if max := cur.Profile.Limits.CIRepairs; max > 0 && cur.CIRepairs >= max {
-					return contract.Fail("ci_repair_limit", "CI repair budget reached")
+				if max := limitValue(*cur, "ci_repairs", cur.Profile.Limits.CIRepairs); max > 0 && cur.CIRepairs >= max {
+					return exhausted("ci_repairs", max, cur.CIRepairs)
 				}
 				cur.CIRepairs++
 				cur.Backoff = 0
@@ -103,6 +143,9 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 				cur.Phase = "checks"
 				return nil
 			})
+		}
+		if failure != nil && (failure.Code == "ci_infra_failure" || failure.Code == "ci_runner_unavailable") && r.InfraRetries < r.Profile.Limits.InfraRetries {
+			return e.retryInfrastructure(ctx, r)
 		}
 		if failure == nil || failure.Code != "ci_transient" {
 			return err
@@ -119,6 +162,13 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 		return e.phase(ctx, r, "verify_delivery")
 	}
 	return e.update(ctx, r, func(cur *contract.Run) error {
+		if cur.CIProblem != problem {
+			cur.CIProblem = problem
+			cur.CIObservations = 0
+		}
+		if problem != "" && err == nil {
+			cur.CIObservations++
+		}
 		cur.NextPoll = min(r.CIDeadline, time.Now().Add(delay).UnixMilli())
 		cur.Backoff = int(backoff / time.Second)
 		cur.Status = "queued"

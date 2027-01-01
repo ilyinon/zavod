@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -40,6 +42,7 @@ func (c Command) GoTest() bool {
 }
 
 type Command struct {
+	When          string     `json:"when,omitempty"`
 	RequiredTests []TestName `json:"required_tests,omitempty"`
 	Kind          string     `json:"kind,omitempty"`
 	ID            string     `json:"id"`
@@ -54,19 +57,23 @@ type SkillTopic struct {
 }
 
 type Profile struct {
-	Sources         *Sources              `json:"sources,omitempty"`
-	Criteria        []Criterion           `json:"criteria,omitempty"`
-	Route           string                `json:"review_route,omitempty"`
-	LowRisk         bool                  `json:"low_risk,omitempty"`
-	MatchMemory     bool                  `json:"matched_memory_only,omitempty"`
-	SkillTopics     map[string]SkillTopic `json:"skill_topics,omitempty"`
-	SkillsDir       string                `json:"skills_dir,omitempty"`
-	RegressionImage string                `json:"regression_image,omitempty"`
-	DisableMemory   bool                  `json:"disable_memory,omitempty"`
-	SchemaVersion   int                   `json:"schema_version"`
-	Connections     map[string]Connection `json:"connections"`
-	Models          map[string]Model      `json:"models"`
-	Execution       struct {
+	Fallbacks         map[string]Model      `json:"fallback_models,omitempty"`
+	RegressionPackage string                `json:"regression_package,omitempty"`
+	RefreshSources    bool                  `json:"refresh_sources,omitempty"`
+	Adaptive          bool                  `json:"adaptive_go,omitempty"`
+	Sources           *Sources              `json:"sources,omitempty"`
+	Criteria          []Criterion           `json:"criteria,omitempty"`
+	Route             string                `json:"review_route,omitempty"`
+	LowRisk           bool                  `json:"low_risk,omitempty"`
+	MatchMemory       bool                  `json:"matched_memory_only,omitempty"`
+	SkillTopics       map[string]SkillTopic `json:"skill_topics,omitempty"`
+	SkillsDir         string                `json:"skills_dir,omitempty"`
+	RegressionImage   string                `json:"regression_image,omitempty"`
+	DisableMemory     bool                  `json:"disable_memory,omitempty"`
+	SchemaVersion     int                   `json:"schema_version"`
+	Connections       map[string]Connection `json:"connections"`
+	Models            map[string]Model      `json:"models"`
+	Execution         struct {
 		Image     string            `json:"image,omitempty"`
 		Mode      string            `json:"mode"`
 		Env       map[string]string `json:"env"`
@@ -79,15 +86,17 @@ type Profile struct {
 		After    []Command `json:"after"`
 	} `json:"checks"`
 	Limits struct {
-		WallSeconds int     `json:"wall_seconds,omitempty"`
-		CostUSD     float64 `json:"estimated_usd,omitempty"`
-		CIRepairs   int     `json:"ci_repairs,omitempty"`
-		PlanRounds  int     `json:"plan_rounds"`
-		CodeRounds  int     `json:"code_rounds"`
-		CheckCycles int     `json:"check_cycles"`
-		Attempts    int     `json:"provider_attempts_per_job"`
-		Turns       int     `json:"api_turns_per_attempt"`
-		Tools       int     `json:"tool_calls_per_attempt"`
+		ActiveSeconds int     `json:"active_seconds,omitempty"`
+		InfraRetries  int     `json:"infra_retries,omitempty"`
+		WallSeconds   int     `json:"wall_seconds,omitempty"`
+		CostUSD       float64 `json:"estimated_usd,omitempty"`
+		CIRepairs     int     `json:"ci_repairs,omitempty"`
+		PlanRounds    int     `json:"plan_rounds"`
+		CodeRounds    int     `json:"code_rounds"`
+		CheckCycles   int     `json:"check_cycles"`
+		Attempts      int     `json:"provider_attempts_per_job"`
+		Turns         int     `json:"api_turns_per_attempt"`
+		Tools         int     `json:"tool_calls_per_attempt"`
 	} `json:"limits"`
 	Timeouts struct {
 		Model int `json:"model_seconds"`
@@ -110,6 +119,8 @@ type JobScope struct {
 	Name       string   `json:"name,omitempty"`
 }
 type GitLab struct {
+	WatchSeconds int                 `json:"watch_seconds,omitempty"`
+	SyncTarget   bool                `json:"sync_target,omitempty"`
 	ReviewerIDs  []int               `json:"reviewer_ids,omitempty"`
 	JobScopes    map[string]JobScope `json:"job_scopes,omitempty"`
 	BaseURL      string              `json:"base_url"`
@@ -152,6 +163,18 @@ func (p Profile) Validate(publish bool) error {
 	roles := Roles
 	if _, ok := p.Models["test_generator"]; ok {
 		roles = append(append([]string{}, Roles...), "test_generator")
+	}
+	for role, fallback := range p.Fallbacks {
+		if _, ok := p.Models[role]; !ok {
+			return fmt.Errorf("unknown fallback role %s", role)
+		}
+		q := p
+		q.Models = maps.Clone(p.Models)
+		q.Models[role] = fallback
+		q.Fallbacks = nil
+		if err := q.Validate(publish); err != nil {
+			return fmt.Errorf("fallback %s: %w", role, err)
+		}
 	}
 	for _, role := range roles {
 		m, ok := p.Models[role]
@@ -198,6 +221,19 @@ func (p Profile) Validate(publish bool) error {
 				return fmt.Errorf("неверный или повторный id/argv проверки %q", command.ID)
 			}
 			seen[command.ID] = true
+			if command.When != "" {
+				if !p.Adaptive || phase != 2 {
+					return fmt.Errorf("when requires adaptive_go and checks.required")
+				}
+				switch command.When {
+				case "format", "race", "lint", "dependencies", "workflow", "api", "migration", "fuzz":
+				default:
+					return fmt.Errorf("invalid check trigger: %s", command.When)
+				}
+				if command.When == "format" && (len(command.Argv) != 2 || command.Argv[0] != "gofmt" || command.Argv[1] != "-l") {
+					return fmt.Errorf("format requires gofmt -l")
+				}
+			}
 			if command.Kind != "" && command.Kind != "go_test_json" || (len(command.RequiredTests) > 0 || command.Kind != "") && (phase != 2 || !command.GoTest()) {
 				return fmt.Errorf("go_test_json requires a direct required go test command")
 			}
@@ -222,6 +258,9 @@ func (p Profile) Validate(publish bool) error {
 		if n < 1 {
 			return fmt.Errorf("лимиты и таймауты должны быть положительными")
 		}
+	}
+	if !slices.ContainsFunc(p.Checks.Required, func(c Command) bool { return c.When == "" }) {
+		return fmt.Errorf("missing unconditional check")
 	}
 	for name, value := range p.Execution.Env {
 		if strings.ContainsAny(name, "=\x00") || strings.ContainsRune(value, 0) {

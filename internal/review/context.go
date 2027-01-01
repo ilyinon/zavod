@@ -14,6 +14,8 @@ import (
 )
 
 type Context struct {
+	Resolved, Dependents, Implementations             []string
+	TypePartial                                       bool
 	Anchors                                           map[string]contract.Ref
 	Required                                          []string
 	Signals                                           Signals
@@ -38,6 +40,14 @@ func (c Context) Prompt(role string) string {
 		}
 	}
 	add("Changed declarations", c.Declarations)
+	if c.TypePartial {
+		fmt.Fprintln(&b, "Partial type information. Check unresolved matches manually.")
+	}
+	if role != "review_minimalism" && role != "review_consistency" {
+		add("Resolved uses including tests", c.Resolved)
+	}
+	add("Dependent packages", c.Dependents)
+	add("Interface implementations", c.Implementations)
 	switch role {
 	case "review_compatibility":
 		add("Interfaces", c.Interfaces)
@@ -164,6 +174,7 @@ func Build(root string, changed []string, plan bool) (Context, error) {
 	if len(names) == 0 {
 		return c, nil
 	}
+	idx := newIndex(read("head/go.mod"))
 	count := 0
 	err = fs.WalkDir(dir.FS(), "head", func(file string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -181,12 +192,13 @@ func Build(root string, changed []string, plan bool) (Context, error) {
 			return fs.SkipAll
 		}
 		src := read(file)
-		set := token.NewFileSet()
+		set := idx.set
 		f, err := parser.ParseFile(set, file, src, parser.SkipObjectResolution)
 		if err != nil {
 			c.Partial = true
 			return nil
 		}
+		idx.add(file, f, len(src))
 		ast.Inspect(f, func(n ast.Node) bool {
 			ref := func(id *ast.Ident) string {
 				return fmt.Sprintf("%s:%d %s", file, set.PositionFor(id.Pos(), false).Line, id.Name)
@@ -217,6 +229,7 @@ func Build(root string, changed []string, plan bool) (Context, error) {
 		})
 		return nil
 	})
+	idx.describe(&c)
 	sort.Strings(c.Required)
 	return c, err
 }

@@ -34,7 +34,7 @@ func reviewPrompt(role, target string, plan bool) string {
 	return fmt.Sprintf("%s Target version %s.\nCategories %v.\n%s", stage, target, review.Categories[role], reviewEvidence)
 }
 func reviewTarget(r contract.Run, plan bool) string {
-	parts := []string{r.InputVersion, r.PlanVersion, r.BaseSHA, r.CandidateSHA, contract.Digest(r.Profile.Models), "review-v5", r.Profile.Route, r.Route, judgePrompt}
+	parts := []string{r.InputVersion, r.PlanVersion, r.BaseSHA, r.CandidateSHA, contract.Digest(r.Profile.Models), "review-v6", r.Profile.Route, r.Route, judgePrompt}
 	if !plan {
 		parts = append(parts, r.Gates["checks"].Target)
 	}
@@ -70,7 +70,21 @@ func (e *Engine) reviewContext(ctx context.Context, r contract.Run, plan bool) (
 	if err != nil {
 		return "", review.Context{}, err
 	}
-	c, err := review.Build(root, paths, plan)
+	key := contract.Digest([]string{r.Repo, r.BaseSHA, r.CandidateSHA})
+	e.indexMu.Lock()
+	c, cached := e.indices[key]
+	e.indexMu.Unlock()
+	if plan || !cached {
+		c, err = review.Build(root, paths, plan)
+		if !plan && err == nil {
+			e.indexMu.Lock()
+			if e.indices == nil || len(e.indices) >= 8 {
+				e.indices = map[string]review.Context{}
+			}
+			e.indices[key] = c
+			e.indexMu.Unlock()
+		}
+	}
 	if err == nil && plan {
 		c.Signals, err = review.Preflight(filepath.Join(root, "head"), fileHints(r), paths)
 	}

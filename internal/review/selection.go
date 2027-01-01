@@ -13,6 +13,7 @@ import (
 
 // Signals keeps direct evidence separate from task prose and project hints.
 type Signals struct {
+	Recheck, Stalled                      bool
 	Task, Plan, Feedback                  string
 	Topics                                map[string]contract.SkillTopic
 	Paths, Imports                        []string
@@ -52,6 +53,12 @@ var keywords = map[string][]string{
 	"configuration_management": {"configuration", "config", "settings", "environment variables", "конфигурация", "конфигурации", "конфиг", "переменные окружения", "переменных окружения"},
 	"go_fuzzing":               {"go fuzz", "fuzzing", "fuzz test", "fuzz target", "фаззинг", "фаззинга"},
 	"architecture_audit":       {"architecture audit", "architectural audit", "architecture review", "technical debt", "аудит архитектуры", "ревью архитектуры", "архитектурный долг", "технический долг"},
+	"go_error_handling":        {"errors is", "errors as", "error wrapping", "оборачивание ошибок"},
+	"temporal_versioning":      {"worker versioning", "getversion", "workflow versioning"},
+	"postgres_locking":         {"select for update", "advisory lock", "postgres locks", "skip locked"},
+	"state_machine":            {"state machine", "переходы состояний"},
+	"resource_lifecycle":       {"resource leak", "resource lifecycle", "утечка ресурсов"},
+	"test_quality":             {"mutation testing", "test quality", "качество тестов"},
 	"go":                       {"golang", "go mod", "go test", "go build", "go vet", "go version"},
 	"temporal":                 {"temporal", "go temporal io", "temporalio"},
 	"postgresql":               {"postgresql", "postgres", "pgx", "lib pq", "постгрес"},
@@ -216,6 +223,12 @@ func (r Registry) Select(role string, s Signals) []Selection {
 		include(name, "core", "role")
 	}
 	event := func(name, source string) { include(name, "event", source) }
+	if s.Recheck && (role == "adjudicator" || role == "author" || role == "review_correctness") {
+		event("fix_verification", "recheck")
+	}
+	if s.Stalled && (role == "author" || role == "diagnostician") {
+		event("alternative_strategy", "stalled")
+	}
 	if s.ExtraContext {
 		event("context_hygiene", "extra_context")
 	}

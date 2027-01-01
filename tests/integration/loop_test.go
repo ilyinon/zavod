@@ -118,7 +118,7 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 	case "author":
 		if probeCase {
 			src := "package sample\nfunc Value()int{return 0}\n"
-			if strings.Contains(string(prompt), "fixture finding") {
+			if strings.Contains(string(prompt), "fixture finding") || strings.Contains(string(prompt), "Frozen failing regression") {
 				src = strings.ReplaceAll(src, "return 0", "return 1")
 			}
 			if err = os.WriteFile(filepath.Join(root, "sample.go"), []byte(src), 0600); err != nil {
@@ -133,7 +133,16 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 				time.Sleep(30 * time.Second)
 			}
 		}
-		if err = os.WriteFile(filepath.Join(root, "implemented.txt"), []byte("done\n"), 0644); err != nil {
+		if strings.Contains(string(prompt), "Repair sample.go") {
+			file := filepath.Join(root, "sample.go")
+			data, err := os.ReadFile(file)
+			if err != nil {
+				panic(err)
+			}
+			if err = os.WriteFile(file, []byte(strings.Replace(string(data), "return active\n", "return active && !replay\n", 1)), 0600); err != nil {
+				panic(err)
+			}
+		} else if err = os.WriteFile(filepath.Join(root, "implemented.txt"), []byte("done\n"), 0644); err != nil {
 			panic(err)
 		}
 		result = map[string]any{"summary": "Реализовано", "blockers": []string{}, "commit_message": "test: implement task"}
@@ -162,15 +171,25 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 				time.Sleep(20 * time.Millisecond)
 			}
 		}
+		recheck := strings.Contains(string(prompt), "Recheck prior blockers") && !strings.Contains(string(prompt), "fixture_persistent")
+		if recheck {
+			verdict = "disproved"
+		}
 		decisions := []any{}
 		for _, match := range regexp.MustCompile(`"id":"([a-f0-9]+)"`).FindAllStringSubmatch(string(prompt), -1) {
 			severity := "major"
 			if verdict == "minor" {
 				severity = "minor"
 			}
-			decisions = append(decisions, map[string]any{"refs": refs, "severity": severity, "origin": "introduced", "counterargument": "checked existing safeguards", "evidence_level": map[bool]string{true: "reproduced", false: "static"}[probeCase], "finding_id": match[1], "verdict": verdict, "evidence": "fixture scenario reproduced"})
+			decisions = append(decisions, map[string]any{"refs": refs, "severity": severity, "origin": "introduced", "counterargument": "checked existing safeguards", "evidence_level": map[bool]string{true: "reproduced", false: "static"}[probeCase && !recheck], "finding_id": match[1], "verdict": verdict, "evidence": map[bool]string{true: "current source disproves the original claim", false: "fixture scenario reproduced"}[recheck]})
 		}
 		result = map[string]any{"target_version": target, "decisions": decisions}
+	case "diagnostician":
+		if strings.Contains(string(prompt), "fixture_persistent") {
+			result = map[string]any{"category": "implementation", "facts": []string{"same blocker"}, "evidence": []string{"unchanged SHA"}, "next_step": "try alternate guard", "confidence": "high"}
+			break
+		}
+		fallthrough
 	default:
 		var checks []review.Check
 		for _, name := range review.Categories[role] {
@@ -870,13 +889,13 @@ func TestPlanRoutesAuthorBeforeFirstEdit(t *testing.T) {
 	}
 	p := profile(t)
 	p.GitLab = &contract.GitLab{BaseURL: "https://fixture.example.org", ProjectID: 42, TargetBranch: "main", PipelineKind: "branch", TargetPolicy: "require_same_target", RequiredJobs: []string{"unit"}, AuthEnv: "ZAVOD_GITLAB_TOKEN"}
-	res, err := svc.Create(ctx, contract.CreateRun{OperationID: contract.ID(), Key: "TEST-1", Repo: project, Base: "main", Task: "fixture_plan_path add implemented.txt", Profile: p, Bugfix: true})
+	res, err := svc.Create(ctx, contract.CreateRun{OperationID: contract.ID(), Key: "TEST-1", Repo: project, Base: "main", Task: "fixture_plan_path fix bug and add implemented.txt", Profile: p})
 	if err != nil {
 		t.Fatal(err)
 	}
 	svc.Engine.Execute(ctx, res.RunID)
 	r, err := db.Get(ctx, res.RunID)
-	if err != nil || r.Status != "verified_local" || !r.Bugfix {
+	if err != nil || r.Status != "verified_local" || r.Bugfix {
 		t.Fatalf("%v %s %+v", err, r.Status, r.Stop)
 	}
 	m, err := db.Metrics(ctx, r.ID)

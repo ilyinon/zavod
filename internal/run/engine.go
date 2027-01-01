@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,8 @@ import (
 )
 
 type Engine struct {
+	indexMu     sync.Mutex
+	indices     map[string]review.Context
 	Store       *store.Store
 	Provider    *provider.Client
 	Publication *publication.Client
@@ -106,6 +109,13 @@ func (e *Engine) Execute(ctx context.Context, id string) {
 			}
 			current.Stop = &contract.Stop{Category: category, Message: err.Error(), JobID: jobID, Budget: budget}
 			if typed != nil {
+				if stop, ok := typed.Details.(limitStop); ok {
+					if current.Budgets == nil {
+						current.Budgets = map[string]contract.Budget{}
+					}
+					current.Budgets[stop.Key] = stop.Value
+					current.Stop.Budget = stop.Key
+				}
 				if stop, ok := typed.Details.(*contract.Stop); ok {
 					current.Stop = stop
 				}
@@ -198,6 +208,14 @@ func (e *Engine) localGates(ctx context.Context, r contract.Run) error {
 			}
 		}
 	}
+	if r.Bugfix && (r.RegressionProof == "" || !slices.Contains(r.Gates["checks"].Artifacts, r.RegressionProof)) {
+		return contract.Fail("regression_required", "missing red/green regression evidence")
+	}
+	for _, item := range r.Ledger {
+		if item.Pending() {
+			return contract.Fail("evidence_stale", "unresolved finding: "+item.Finding.ID)
+		}
+	}
 	if err := e.acceptance(ctx, r); err != nil {
 		return err
 	}
@@ -211,6 +229,27 @@ func (e *Engine) localGates(ctx context.Context, r contract.Run) error {
 func (e *Engine) step(ctx context.Context, r contract.Run) error {
 	if r.RefreshOnly {
 		return e.refreshRemote(ctx, r)
+	}
+	if r.Sync != nil {
+		return e.finishSync(ctx, r)
+	}
+	if r.Publish && r.Profile.GitLab != nil && r.Profile.GitLab.SyncTarget && (r.Phase == "publish" || r.Phase == "await_ci" || r.Phase == "verify_delivery") {
+		syncCtx := ctx
+		if r.CIDeadline != 0 && r.Phase != "publish" {
+			var cancel context.CancelFunc
+			syncCtx, cancel = context.WithDeadline(ctx, time.UnixMilli(r.CIDeadline))
+			defer cancel()
+		}
+		target, err := e.Publication.SyncTarget(syncCtx, r)
+		if syncCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			return contract.Fail("ci_timeout", "Таймаут синхронизации целевой ветки")
+		}
+		if err != nil {
+			return err
+		}
+		if target != "" {
+			return e.stageSync(ctx, r, target)
+		}
 	}
 	if r.Phase == "publish" || r.Phase == "verify_delivery" {
 		if gate, ok := r.Gates["checks"]; ok && gate.Target != contract.Digest([]string{r.CandidateSHA, e.environment(r)}) {
@@ -236,6 +275,9 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 	}
 	switch r.Phase {
 	case "prepare":
+		if r.Bugfix && r.Profile.RegressionImage == "" {
+			return contract.Fail("regression_required", "--bugfix requires a pinned regression_image")
+		}
 		if err := workspace.Prepare(ctx, e.Store.RunDir(r.ID), r); err != nil {
 			return err
 		}
@@ -260,6 +302,7 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 		return e.update(ctx, r, func(current *contract.Run) error {
 			current.PlannerArtifact = plannerID
 			current.Plan = plan
+			attempted(current, "plan_review")
 			current.RecheckPlan = false
 			current.PlanVersion = contract.Digest([]string{r.InputVersion, plan})
 			current.PlanRound = 0
@@ -283,6 +326,9 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 				return contract.Fail("human_plan_approval", "Требуется одобрение плана "+r.PlanVersion)
 			}
 		}
+		if r.Bugfix && r.RegressionProof == "" {
+			return e.reproduce(ctx, r)
+		}
 		target := contract.Digest([]string{r.InputVersion, r.PlanVersion, r.CandidateSHA, r.Feedback, "author-v1"})
 		result, authorID, err := e.authorResult(ctx, r, target, r.Budgets["code_rounds"].Consumed+1)
 		if err != nil {
@@ -296,9 +342,13 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 			return err
 		}
 		return e.update(ctx, r, func(current *contract.Run) error {
+			if sha == r.CandidateSHA {
+				current.NoProgress++
+			}
 			reuseChecks := len(r.Probes) == 0 && !r.CheckRetainedChanges && sha == r.CandidateSHA && current.Gates["checks"].Target == contract.Digest([]string{sha, e.environment(r)})
 			current.CandidateSHA = sha
 			current.AuthorArtifact = authorID
+			attempted(current, "code_review")
 			current.FeedbackSource = ""
 			current.CheckRetainedChanges = false
 			current.CodeRound = 0
@@ -321,12 +371,15 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 		if err := e.localGates(ctx, r); err != nil {
 			return err
 		}
-		if r.Publish {
-			if err := checkSources(ctx, r); err != nil {
+		if r.Publish || r.Profile.RefreshSources {
+			if changed, err := e.refreshInputs(ctx, r); changed || err != nil {
 				return err
 			}
 		}
 		if r.CandidateSHA == r.BaseSHA {
+			if len(r.Profile.Criteria) == 0 {
+				return contract.Fail("insufficient_evidence", "already_fixed requires an explicit acceptance criterion checked at the target SHA")
+			}
 			if !r.Publish {
 				return contract.Fail("evidence_stale", "already_fixed требует подтверждённых target CI jobs и профиля публикации")
 			}
@@ -402,10 +455,25 @@ func (e *Engine) job(ctx context.Context, r contract.Run, role, target string, r
 }
 func (e *Engine) jobWith(ctx context.Context, r contract.Run, role, target string, round int, contextText string, policy jobPolicy, expectedIDs ...string) (map[string]any, string, error) {
 	model := r.Profile.Models[role]
+	fallback, available := r.Profile.Fallbacks[role]
+	selectFallback := func() {
+		r.Profile.Models = maps.Clone(r.Profile.Models)
+		r.Profile.Models[role] = fallback
+		model = fallback
+		available = false
+	}
 	connectionKey := provider.ConnectionKey(r.Profile.Connections[model.Connection])
 	reason, healthErr := e.Store.Health(ctx, connectionKey)
 	if healthErr != nil {
 		return nil, "", healthErr
+	}
+	if reason != "" && available {
+		selectFallback()
+		connectionKey = provider.ConnectionKey(r.Profile.Connections[model.Connection])
+		reason, healthErr = e.Store.Health(ctx, connectionKey)
+		if healthErr != nil {
+			return nil, "", healthErr
+		}
 	}
 	if reason != "" {
 		return nil, "", &contract.Error{Code: "provider_unavailable", Message: reason, Details: &contract.Stop{Category: "provider_unavailable", Message: reason, ConnectionID: connectionKey}}
@@ -460,6 +528,13 @@ func (e *Engine) jobWith(ctx context.Context, r contract.Run, role, target strin
 		if len(r.Profile.Criteria) > 0 {
 			data, _ := json.Marshal(r.Profile.Criteria)
 			fmt.Fprintf(&inputs, "Required acceptance criteria. Address each ID in the plan and review.\n%s\n", data)
+		}
+		if role == "author" && r.RegressionProof != "" {
+			_, data, err := e.Store.Artifact(ctx, r.RegressionProof)
+			if err != nil {
+				return nil, "", err
+			}
+			fmt.Fprintf(&inputs, "Frozen failing regression on base. Fix its cause and add a durable equivalent project test.\n%s\n", data)
 		}
 		var skills review.Registry
 		for _, id := range r.InputArtifacts {
@@ -583,6 +658,7 @@ Context:
 		if err = e.Store.Register(ctx, promptArtifact); err != nil {
 			return nil, "", err
 		}
+		job.UsedModel = &model
 		var usage contract.Usage
 		final, log, callErr := e.Provider.Call(ctx, provider.Request{Usage: &usage, Job: job, Profile: r.Profile, Root: root, ExecutionDir: filepath.Join(e.Store.RunDir(r.ID), "execution"), Prompt: prompt, OnStart: func() error {
 			job.Status = "running"
@@ -646,6 +722,14 @@ Context:
 		}
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
+		}
+		if available && job.Attempts < job.AttemptLimit && eligibleFallback(callErr) {
+			selectFallback()
+			connectionKey = provider.ConnectionKey(r.Profile.Connections[model.Connection])
+			if reason, err := e.Store.Health(ctx, connectionKey); err != nil || reason != "" {
+				return nil, "", callErr
+			}
+			continue
 		}
 		contextText += "\nCorrect the previous response error: " + callErr.Error()
 		if strings.Contains(callErr.Error(), "auth:") || strings.Contains(callErr.Error(), "model_unavailable") || strings.Contains(callErr.Error(), "outcome_unknown") {
@@ -760,11 +844,15 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 	if firstErr != nil {
 		return firstErr
 	}
+	fresh := slices.Clone(findings)
+	carry := pending(r, r.Phase)
+	findings = append(findings, carry...)
+	var judgeID string
 	decisions := []contract.Decision{}
 	var probes probeSet
 	if len(findings) > 0 {
 		sort.Slice(findings, func(i, j int) bool { return findings[i].ID < findings[j].ID })
-		probes, err = e.probes(ctx, r, root, target, round, findings, info.Signals)
+		probes, err = e.probes(ctx, r, root, target, round, fresh, info.Signals)
 		if err != nil {
 			return err
 		}
@@ -779,6 +867,9 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 			if err := validate(b); err != nil {
 				return err
 			}
+			if err := verifyDisposition(r, b); err != nil {
+				return err
+			}
 			return probes.validate(b)
 		}
 		data, _ := json.Marshal(struct {
@@ -789,10 +880,20 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 		for i, finding := range findings {
 			ids[i] = finding.ID
 		}
-		result, artifact, err := e.jobWith(ctx, r, "adjudicator", contract.Digest([]string{target, string(data)}), round, info.Prompt("adjudicator")+judgePrompt+string(data), judge, ids...)
+		instructions := judgePrompt
+		if len(carry) > 0 {
+			ids := []string{}
+			for _, f := range carry {
+				ids = append(ids, f.ID)
+			}
+			sort.Strings(ids)
+			instructions = "Recheck prior blockers " + strings.Join(ids, ", ") + ". For each, explicitly disprove it with current source or plan evidence if fixed or incorrect. Otherwise confirm or mark unresolved. A missing reviewer report never demonstrates a fix.\n" + instructions
+		}
+		result, artifact, err := e.jobWith(ctx, r, "adjudicator", contract.Digest([]string{target, instructions, string(data)}), round, info.Prompt("adjudicator")+instructions+string(data), judge, ids...)
 		if err != nil {
 			return err
 		}
+		judgeID = artifact
 		artifacts = append(artifacts, artifact)
 		data, _ = json.Marshal(result["decisions"])
 		if err = json.Unmarshal(data, &decisions); err != nil {
@@ -820,14 +921,17 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 			return context.Canceled
 		}
 		current.Route = effective
-		current.Findings = findings
-		current.Decisions = decisions
+		current.Findings = fresh
+		current.Decisions = nil
+		for _, f := range fresh {
+			current.Decisions = append(current.Decisions, byFinding[f.ID])
+		}
 		var blockers []contract.Finding
 		var blockerDecisions []contract.Decision
 		planDefect := false
 		for _, finding := range findings {
 			decision := byFinding[finding.ID]
-			if !current.ReviewMode.Blocks(finding, decision) {
+			if !disposition(current, finding, decision, judgeID) {
 				continue
 			}
 			if probes.reports[finding.ID].Head.State == "failed" {
@@ -849,6 +953,10 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 				}
 			}
 			current.Gates[kind] = contract.Gate{Kind: kind, Target: target, SHA: r.CandidateSHA, Artifacts: artifacts, ObservedAt: contract.Now()}
+			if !plan {
+				current.UnchangedReviews = 0
+				current.LastReviewFingerprint = ""
+			}
 			current.Phase = next
 			return nil
 		}
@@ -876,7 +984,7 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 			fingerprints = append(fingerprints, contract.Digest([]string{finding.Location, strings.ToLower(strings.Join(strings.Fields(finding.Title), " ")), finding.Scenario, finding.Origin}))
 		}
 		sort.Strings(fingerprints)
-		fingerprint := contract.Digest(fingerprints)
+		fingerprint := contract.Digest(slices.Compact(fingerprints))
 		if current.LastReviewFingerprint == fingerprint {
 			current.UnchangedReviews++
 		} else {
@@ -884,6 +992,11 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 		}
 		current.LastReviewFingerprint = fingerprint
 		if current.UnchangedReviews >= 2 {
+			if current.UnchangedReviews >= 3 {
+				current.Status = "attention_required"
+				current.Stop = &contract.Stop{Category: "clarification_required", Message: "No progress after independent rediagnosis. Supply evidence or clarify scope."}
+				return nil
+			}
 			current.CheckFailure = "Повторяются блокирующие замечания на неизменном candidate.\n" + string(data)
 			current.Phase = "checks"
 		}
@@ -965,12 +1078,24 @@ func (e *Engine) commands(ctx context.Context, r contract.Run, commands []contra
 			return err
 		}
 		if runErr != nil {
-			return fmt.Errorf("проверка %s: %w; artifact %s", command.ID, runErr, artifact.ID)
+			comparison := e.compareStatic(ctx, r, command, result.Output)
+			if isolated && result.ExitCode == 125 {
+				return contract.Fail("container_unavailable", "Docker failed to start: "+artifact.ID)
+			}
+			return fmt.Errorf("проверка %s: %w; artifact %s %s", command.ID, runErr, artifact.ID, comparison)
 		}
 		if result.Truncated {
 			return fmt.Errorf("проверка %s: вывод усечён", command.ID)
 		}
 		if evidence != nil {
+			if !isolated {
+				if err := workspace.Clean(ctx, work, r.CandidateSHA, r.Branch); err != nil {
+					return contract.Fail("dirty_check", command.ID+": "+err.Error())
+				}
+			}
+			if command.When == "format" && strings.TrimSpace(result.Output) != "" {
+				return fmt.Errorf("gofmt changes required: %s", artifact.ID)
+			}
 			evidence[command.ID] = artifact.ID
 			patterns := append([]string{`(?im)(?:\b[1-9][0-9]*\s+skipped\b|^\s*(?:--- )?SKIP\b|\bskipped=[1-9])`}, command.SkipPatterns...)
 			if goTest {
@@ -1023,10 +1148,27 @@ func (e *Engine) checks(ctx context.Context, r contract.Run) error {
 	if err := workspace.Clean(ctx, work, r.CandidateSHA, r.Branch); err != nil {
 		return err
 	}
+	required := r.Profile.Checks.Required
+	if r.Profile.Adaptive {
+		root, info, err := e.reviewContext(ctx, r, false)
+		if err != nil {
+			return err
+		}
+		required, err = selectChecks(r.Profile, info, root)
+		os.RemoveAll(root)
+		if err != nil {
+			return err
+		}
+	}
 	beforeEnv := e.environment(r)
 	checkErr := e.commands(ctx, r, r.Profile.Checks.Before, nil)
+	if checkErr == nil && len(r.Profile.Checks.Before) > 0 {
+		if err := workspace.Clean(ctx, work, r.CandidateSHA, r.Branch); err != nil {
+			checkErr = contract.Fail("dirty_check", "before: "+err.Error())
+		}
+	}
 	if checkErr == nil {
-		checkErr = e.commands(ctx, r, r.Profile.Checks.Required, requiredEvidence)
+		checkErr = e.commands(ctx, r, required, requiredEvidence)
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Duration(r.Profile.Timeouts.Check)*time.Second)
 	cleanupErr := e.commands(cleanupCtx, r, r.Profile.Checks.After, nil)
@@ -1034,13 +1176,20 @@ func (e *Engine) checks(ctx context.Context, r contract.Run) error {
 	if cleanupErr != nil {
 		checkErr = fmt.Errorf("cleanup: %w; checks: %v", cleanupErr, checkErr)
 	}
-	if checkErr == nil {
-		checkErr = workspace.Clean(ctx, work, r.CandidateSHA, r.Branch)
+	if err := workspace.Clean(ctx, work, r.CandidateSHA, r.Branch); err != nil {
+		return err
 	}
 	if checkErr == nil && beforeEnv != e.environment(r) {
 		checkErr = fmt.Errorf("окружение изменилось во время проверок")
 	}
 	if checkErr != nil {
+		var issue *contract.Error
+		if errors.As(checkErr, &issue) && issue.Code == "container_unavailable" && cleanupErr == nil && r.InfraRetries < r.Profile.Limits.InfraRetries {
+			return e.retryInfrastructure(ctx, r)
+		}
+		if errors.As(checkErr, &issue) && issue.Code == "dirty_check" {
+			return checkErr
+		}
 		return e.update(context.Background(), r, func(current *contract.Run) error {
 			current.CheckFailure = checkErr.Error()
 			current.FeedbackSource = "check_failure"
@@ -1062,7 +1211,7 @@ func (e *Engine) checks(ctx context.Context, r contract.Run) error {
 		return err
 	}
 	ids := probeIDs
-	for _, cmd := range r.Profile.Checks.Required {
+	for _, cmd := range required {
 		ids = append(ids, requiredEvidence[cmd.ID])
 	}
 	for _, criterion := range r.Profile.Criteria {

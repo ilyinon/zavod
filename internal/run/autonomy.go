@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"regexp"
 	"slices"
@@ -67,13 +68,19 @@ func (e *Engine) limits(ctx context.Context, r contract.Run) error {
 		return nil
 	}
 	limits := r.Profile.Limits
+	if limit := limitValue(r, "active_seconds", limits.ActiveSeconds); limit > 0 {
+		active := int(r.Clock.At(time.Now().UnixMilli()).Active / 1000)
+		if active >= limit {
+			return exhausted("active_seconds", limit, active)
+		}
+	}
 	if limits.WallSeconds > 0 {
 		started, err := time.Parse(time.RFC3339Nano, r.CreatedAt)
 		if err != nil {
 			return err
 		}
-		if time.Since(started) >= time.Duration(limits.WallSeconds)*time.Second {
-			return contract.Fail("run_time_limit", "Run time budget reached")
+		if limit := limitValue(r, "wall_seconds", limits.WallSeconds); int(time.Since(started).Seconds()) >= limit {
+			return exhausted("wall_seconds", limit, int(time.Since(started).Seconds()))
 		}
 	}
 	if limits.CostUSD > 0 {
@@ -84,11 +91,34 @@ func (e *Engine) limits(ctx context.Context, r contract.Run) error {
 		if m.Total.Attempts > 0 && m.Total.Cost == nil {
 			return contract.Fail("cost_unknown", "Cannot enforce budget without pricing and token usage")
 		}
-		if m.Total.Cost != nil && *m.Total.Cost >= limits.CostUSD {
-			return contract.Fail("cost_limit", "Estimated cost budget reached")
+		initial := int(math.Ceil(limits.CostUSD * 100))
+		extra := limitValue(r, "cost_cents", initial) - initial
+		if m.Total.Cost != nil && *m.Total.Cost >= limits.CostUSD+float64(extra)/100 {
+			return exhausted("cost_cents", limitValue(r, "cost_cents", int(math.Ceil(limits.CostUSD*100))), int(math.Ceil(*m.Total.Cost*100)))
 		}
 	}
 	return nil
+}
+
+type limitStop struct {
+	Key   string
+	Value contract.Budget
+}
+
+func limitValue(r contract.Run, key string, initial int) int {
+	return max(initial, r.Budgets[key].Limit)
+}
+func exhausted(key string, limit, used int) error {
+	return &contract.Error{Code: "budget_exhausted", Message: "Limit reached: " + key, Details: limitStop{key, contract.Budget{Limit: limit, Consumed: used}}}
+}
+func eligibleFallback(err error) bool {
+	msg := err.Error()
+	for _, prefix := range []string{"model_unavailable:", "rate_limit:", "network:", "provider: HTTP 5"} {
+		if strings.HasPrefix(msg, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func dockerArgs(p contract.Profile, work, id string, argv []string) ([]string, error) {

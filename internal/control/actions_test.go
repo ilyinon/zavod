@@ -121,6 +121,10 @@ func TestRemoteRefreshKeepsEvidenceAndBudgets(t *testing.T) {
 }
 
 func TestFeedbackReopensOnce(t *testing.T) {
+	t.Run("manual", func(t *testing.T) { feedbackFixture(t, false) })
+	t.Run("watcher", func(t *testing.T) { feedbackFixture(t, true) })
+}
+func feedbackFixture(t *testing.T, auto bool) {
 	ctx := context.Background()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
@@ -135,15 +139,24 @@ func TestFeedbackReopensOnce(t *testing.T) {
 	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", CandidateSHA: "candidate", Branch: "feature", Publish: true,
 		Publication: &contract.Publication{CandidateSHA: "candidate", Ready: true, MRIID: 11, UserID: 7, TargetSHA: "target"},
 		Gates:       map[string]contract.Gate{"checks": {}, "code": {}, "publication": {}, "plan": {}}}
-	r.Profile.GitLab = &contract.GitLab{BaseURL: "https://gitlab.fixture", ProjectID: 42, TargetBranch: "main", AuthEnv: "TEST_READBACK", ReviewerIDs: []int{12}}
+	r.Profile.GitLab = &contract.GitLab{BaseURL: "https://gitlab.fixture", ProjectID: 42, TargetBranch: "main", AuthEnv: "TEST_READBACK", ReviewerIDs: []int{12}, WatchSeconds: 15}
 	res, err := db.Create(ctx, r, contract.ID(), "original", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := contract.Action{OperationID: contract.ID(), ExpectedRevision: res.Revision, Action: "feedback"}
-	for range 2 {
-		if _, err = s.Action(ctx, r.ID, a); err != nil {
-			t.Fatal(err)
+	if auto {
+		next := map[string]time.Time{}
+		for range 2 {
+			if err := s.pollFeedback(ctx, time.Now(), next); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else {
+		a := contract.Action{OperationID: contract.ID(), ExpectedRevision: res.Revision, Action: "feedback"}
+		for range 2 {
+			if _, err = s.Action(ctx, r.ID, a); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	after, err := db.Get(ctx, r.ID)

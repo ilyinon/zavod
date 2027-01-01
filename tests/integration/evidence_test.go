@@ -28,19 +28,37 @@ func TestEvalWithFixtureProvider(t *testing.T) {
 	}
 }
 
-func TestGeneratedRegressionAndMemory(t *testing.T) {
+func TestLoopEvaluation(t *testing.T) {
+	fakeRegressionDocker(t)
+	p := profile(t)
+	p.RegressionImage = "go@sha256:" + strings.Repeat("c", 64)
+	p.Checks.Required[0].Argv = []string{"must-never-execute"}
+	score, err := evals.RunLoop(context.Background(), p, "replay-bug", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if score.Accepted != 1 || score.AutonomousRate == nil || *score.AutonomousRate != 1 {
+		t.Fatalf("%+v", score)
+	}
+}
+
+func fakeRegressionDocker(t *testing.T) {
 	// Fake ONLY the Docker executable. Verify transport of both snapshots
 	// and the generated file. Never run generated Go code on this host.
 	bin := t.TempDir()
 	docker := `#!/bin/sh
 set -eu
 test "$1" = run
+case "$*" in *"--entrypoint go "*) exit 0;; esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 tar -xf -
 test -f reviewloop_generated_test.go
 test ! -e .git
+if grep -q 'Cancel(' reviewloop_generated_test.go; then
+ grep -q 'return active && !replay' sample.go || exit 2
+fi
 if ! test -e sample.go; then echo '{}'; exit 1; fi
 echo '{"Action":"run","Test":"TestReviewLoopRegression"}'
 if grep -q 'return 0' sample.go; then
@@ -54,6 +72,9 @@ echo '{"Action":"pass","Test":"TestReviewLoopRegression"}'
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+}
+func TestGeneratedRegressionAndMemory(t *testing.T) {
+	fakeRegressionDocker(t)
 	p := profile(t)
 	p.RegressionImage = "golang@sha256:" + strings.Repeat("a", 64)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)

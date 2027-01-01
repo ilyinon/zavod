@@ -56,8 +56,14 @@ func (e *Engine) mrDraft(ctx context.Context, r contract.Run) (contract.Artifact
 		return contract.Artifact{}, contract.Fail("evidence_stale", "Не подтверждена версия для описания MR")
 	}
 	var checks []string
-	for _, cmd := range r.Profile.Checks.Required {
-		checks = append(checks, cmd.ID)
+	for _, id := range r.Gates["checks"].Artifacts {
+		a, _, err := e.Store.Artifact(ctx, id)
+		if err != nil {
+			return contract.Artifact{}, err
+		}
+		if name, ok := strings.CutPrefix(a.Kind, "check:"); ok {
+			checks = append(checks, name)
+		}
 	}
 	ci := "результат не подтверждён"
 	if p := r.Publication; r.Publish && p != nil && p.Ready && p.CandidateSHA == r.CandidateSHA && p.PipelineID > 0 {
