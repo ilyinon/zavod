@@ -138,7 +138,7 @@ func Load(ctx context.Context, s contract.Sources, key string) ([]contract.Docum
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
-	if s.Comments || s.Discover || len(s.AcceptanceFields) > 0 {
+	if s.Related || s.Comments || s.Discover || len(s.AcceptanceFields) > 0 {
 		return loadContext(ctx, s, nil, key)
 	}
 	var pages PageSource

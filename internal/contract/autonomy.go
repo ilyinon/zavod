@@ -15,6 +15,10 @@ type Endpoint struct {
 	EmailEnv string `json:"email_env,omitempty"`
 }
 type Sources struct {
+	Related          bool              `json:"related,omitempty"`
+	MaxRelated       int               `json:"max_related,omitempty"`
+	BlockedBy        []string          `json:"blocked_by,omitempty"`
+	RelatedProjects  []string          `json:"related_projects,omitempty"`
 	Comments         bool              `json:"comments,omitempty"`
 	MaxComments      int               `json:"max_comments,omitempty"`
 	Discover         bool              `json:"discover_confluence,omitempty"`
@@ -26,6 +30,9 @@ type Sources struct {
 	Pages            []string          `json:"page_ids,omitempty"`
 }
 type Document struct {
+	Kind       string            `json:"kind,omitempty"`
+	Relation   string            `json:"relation,omitempty"`
+	Required   bool              `json:"required,omitempty"`
 	Acceptance map[string]string `json:"acceptance,omitempty"`
 	ID         string            `json:"id"`
 	URL        string            `json:"url"`
@@ -84,6 +91,9 @@ func (p *Profile) BindAcceptance(doc Document) error {
 var pageNumber = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
 
 func (s Sources) Validate() error {
+	if s.MaxRelated < 0 || s.MaxRelated > 8 || (!s.Related && (len(s.RelatedProjects) > 0 || len(s.BlockedBy) > 0)) {
+		return fmt.Errorf("invalid related issue settings")
+	}
 	if s.MaxComments < 0 || s.MaxComments > 200 || s.MaxPages < 0 || s.MaxPages > 16 || s.Discover && s.Confluence == nil || s.MaxPages > 0 && len(s.Pages) > s.MaxPages || len(s.AcceptanceFields) > 16 {
 		return fmt.Errorf("invalid import limits or Confluence endpoint")
 	}

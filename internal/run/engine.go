@@ -554,6 +554,20 @@ func (e *Engine) jobWith(ctx context.Context, r contract.Run, role, target strin
 			if len(r.Documents) > 0 && a.Kind == "source:"+r.Documents[0].URL {
 				continue
 			}
+			if role != "author" && strings.HasPrefix(a.Kind, "source:") {
+				var d contract.Document
+				if err := json.Unmarshal(data, &d); err != nil {
+					return nil, "", err
+				}
+				if !d.Required && (d.Kind == "related" || d.Kind == "page") && len(d.Body) > 4096 {
+					name := "artifacts/source-" + a.ID + ".json"
+					if err = process.Atomic(filepath.Join(root, name), data, 0600); err != nil {
+						return nil, "", err
+					}
+					fmt.Fprintf(&inputs, "\nOptional %s %s %s. Read %s for full details. Preview: %.512s\n", d.Kind, d.Relation, d.URL, name, d.Body)
+					continue
+				}
+			}
 			if a.Kind == "memory" {
 				signals.ExtraContext = true
 				var facts []store.Fact
