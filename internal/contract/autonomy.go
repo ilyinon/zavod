@@ -50,6 +50,7 @@ type Criterion struct {
 	Manual   bool   `json:"manual,omitempty"`
 }
 type Note struct {
+	Pending    bool   `json:"pending,omitempty"`
 	Category   string `json:"category,omitempty"`
 	Suggestion bool   `json:"suggestion,omitempty"`
 	Path       string `json:"path,omitempty"`

@@ -18,6 +18,11 @@ import (
 )
 
 func TestNoOpRequiresCriteria(t *testing.T) {
+	for _, tc := range []string{"missing_criteria", "stable", "target_moved"} {
+		t.Run(tc, func(t *testing.T) { testNoOp(t, tc) })
+	}
+}
+func testNoOp(t *testing.T, tc string) {
 	ctx := context.Background()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
@@ -51,7 +56,11 @@ func TestNoOpRequiresCriteria(t *testing.T) {
 		var value any
 		switch path {
 		case "/repository/branches/main":
-			value = map[string]any{"commit": map[string]string{"id": sha}}
+			head, e := workspace.Git(ctx, project, "rev-parse", "HEAD")
+			if e != nil {
+				t.Error(e)
+			}
+			value = map[string]any{"commit": map[string]string{"id": head}}
 		case "/pipelines":
 			value = []any{pipeline}
 		case "/pipelines/25":
@@ -59,6 +68,11 @@ func TestNoOpRequiresCriteria(t *testing.T) {
 		case "/pipelines/25/jobs":
 			value = []any{map[string]any{"id": 2, "name": "unit", "pipeline": pipeline, "status": "success"}}
 		case "/pipelines/25/bridges":
+			if tc == "target_moved" {
+				if _, e := workspace.Git(ctx, project, "-c", "user.name=T", "-c", "user.email=t@example.org", "revert", "--no-edit", sha); e != nil {
+					t.Error(e)
+				}
+			}
 			value = []any{}
 		default:
 			t.Error(path)
@@ -72,6 +86,9 @@ func TestNoOpRequiresCriteria(t *testing.T) {
 	p := profile(t)
 	p.GitLab = &contract.GitLab{BaseURL: server.URL, AuthEnv: "NOOP_TOKEN", ProjectID: 42, TargetBranch: "main", TargetPolicy: "require_same_target", PipelineKind: "branch", RequiredJobs: []string{"unit"}}
 	p.Criteria = nil
+	if tc != "missing_criteria" {
+		p.Criteria = []contract.Criterion{{ID: "done", Source: "TASK-1", Expected: "implemented.txt contains done", Check: "file"}}
+	}
 	res, err := s.Create(ctx, contract.CreateRun{OperationID: contract.ID(), Key: "TASK-1", Repo: project, Base: "main", Task: "fixture_noop create missing.txt", Profile: p, Publish: true})
 	if err != nil {
 		t.Fatal(err)
@@ -80,6 +97,18 @@ func TestNoOpRequiresCriteria(t *testing.T) {
 	r, err := db.Get(ctx, res.RunID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if tc == "stable" {
+		if r.Status != "already_fixed" || !r.Publication.Ready {
+			t.Fatalf("status %s stop %+v", r.Status, r.Stop)
+		}
+		return
+	}
+	if tc == "target_moved" {
+		if r.Status != "attention_required" || r.Stop == nil || r.Stop.Category != "evidence_stale" || r.Publication != nil && r.Publication.Ready {
+			t.Fatalf("status %s stop %+v", r.Status, r.Stop)
+		}
+		return
 	}
 	_, missing := workspace.Git(ctx, project, "show", sha+":missing.txt")
 	t.Logf("status=%s, target missing requested file=%v, criteria=%d", r.Status, missing != nil, len(p.Criteria))

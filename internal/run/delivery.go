@@ -57,6 +57,7 @@ func (e *Engine) refreshRemote(ctx context.Context, r contract.Run) error {
 		return contract.Fail("invalid_transition", "Отсутствует опубликованный MR")
 	}
 	p := r.Publication
+	p.DeliveredAt = r.DeliveryTime()
 	p.Ready = false
 	ready, err := e.Publication.Observe(ctx, r, false)
 	switch {

@@ -88,7 +88,7 @@ func TestRemoteRefreshKeepsEvidenceAndBudgets(t *testing.T) {
 	s.Engine.Publication.HTTP.Transport = rt
 	t.Setenv("TEST_READBACK", "fixture")
 	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", CandidateSHA: "candidate", Branch: "feature", Publish: true,
-		Publication: &contract.Publication{Ready: true, MRIID: 11, UserID: 7, TargetSHA: "target"},
+		Publication: &contract.Publication{CandidateSHA: "candidate", Ready: true, MRIID: 11, UserID: 7, TargetSHA: "target"},
 		Gates:       map[string]contract.Gate{"checks": {Target: "previous-session", SHA: "candidate"}, "code": {SHA: "candidate"}, "publication": {SHA: "candidate"}},
 		Budgets:     map[string]contract.Budget{"code_rounds": {Consumed: 2, Limit: 3}}}
 	r.Profile.GitLab = &contract.GitLab{BaseURL: "https://gitlab.fixture", ProjectID: 42, TargetBranch: "main", PipelineKind: "branch", RequiredJobs: []string{"unit"}, AuthEnv: "TEST_READBACK"}
@@ -105,7 +105,7 @@ func TestRemoteRefreshKeepsEvidenceAndBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rt.calls != 7 || after.Publication.PipelineID != 25 || after.Status != "delivered" || after.Publication.Ready || after.Publication.StaleReason == "" || after.RefreshOnly || len(after.Gates) != 3 || after.Budgets["code_rounds"].Consumed != 2 {
+	if rt.calls != 10 || after.Publication.PipelineID != 25 || after.Status != "delivered" || after.Publication.Ready || after.Publication.StaleReason == "" || after.RefreshOnly || len(after.Gates) != 3 || after.Budgets["code_rounds"].Consumed != 2 {
 		t.Fatalf("unexpected readback: %+v calls=%d", after, rt.calls)
 	}
 	a = contract.Action{OperationID: contract.ID(), ExpectedRevision: after.Revision, Action: "re_review"}

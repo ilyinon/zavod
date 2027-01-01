@@ -215,7 +215,7 @@ func (c *Client) VerifyTarget(ctx context.Context, r contract.Run) error {
 		return err
 	}
 	if target != r.CandidateSHA {
-		return fmt.Errorf("already_fixed: текущий target отличается от проверенного candidate")
+		return contract.Fail("evidence_stale", "already_fixed: текущий target отличается от проверенного candidate")
 	}
 
 	query := "/pipelines?sha=" + url.QueryEscape(target) + "&ref=" + url.QueryEscape(g.TargetBranch)
@@ -243,6 +243,9 @@ func (c *Client) VerifyTarget(ctx context.Context, r contract.Run) error {
 		v := selectJobs(g, pipeline, jobs)
 		if v.outcome != "passed" {
 			return fmt.Errorf("already_fixed: target CI и обязательные jobs ещё не подтверждены")
+		}
+		if err = c.checkTarget(ctx, g, target); err != nil {
+			return err
 		}
 		p := &contract.Publication{OperationID: contract.ID(), CandidateSHA: target, TargetSHA: target, PipelineID: pipeline.ID, PipelineSHA: pipeline.SHA, Status: "success", Jobs: v.states, Evidence: v.evidence, Outcome: v.outcome, Ready: true, ObservedAt: contract.Now()}
 		return c.save(ctx, r.ID, p)

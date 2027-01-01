@@ -82,13 +82,9 @@ func TestAuditReadyReadback(t *testing.T) {
 	if !*put {
 		t.Fatal("expected draft transition")
 	}
-	actual, err := c.branch(context.Background(), r.Profile.GitLab, "main")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("ready=%v recorded=%s current=%s", ready, r.Publication.TargetSHA, actual)
-	if ready && r.Publication.TargetSHA != actual {
-		t.Error("target advanced at Draft removal under require_same_target")
+	mr, err := c.readMR(context.Background(), r, r.Publication)
+	if err != nil || !mr.Draft || r.Publication.Ready {
+		t.Fatalf("Draft was not restored: %+v %v", mr, err)
 	}
 }
 
