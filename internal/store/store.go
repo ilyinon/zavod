@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 	"reviewloop/internal/contract"
@@ -99,6 +100,20 @@ func event(ctx context.Context, tx *sql.Tx, scope string, revision int64, kind s
 	return err
 }
 func writeRun(ctx context.Context, tx *sql.Tx, r *contract.Run, kind string) error {
+	r.Clock = r.Clock.At(time.Now().UnixMilli())
+	r.Clock.State = ""
+	switch r.Status {
+	case "running", "queued":
+		if r.Phase == "await_ci" || r.Phase == "verify_delivery" {
+			r.Clock.State = "ci"
+		} else if r.Status == "queued" {
+			r.Clock.State = "queue"
+		} else {
+			r.Clock.State = "active"
+		}
+	case "attention_required", "interrupted":
+		r.Clock.State = "human"
+	}
 	r.Revision++
 	r.UpdatedAt = contract.Now()
 	r.Actions()

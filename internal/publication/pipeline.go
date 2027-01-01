@@ -187,6 +187,12 @@ func selectJobs(g *contract.GitLab, p Pipeline, jobs []contract.JobEvidence) ver
 			case "", "script_failure":
 			case "runner_system_failure", "stuck_or_timeout_failure", "scheduler_failure", "api_failure", "runner_unsupported", "job_execution_timeout", "missing_dependency_failure", "data_integrity_failure":
 				v.outcome = "infra_failure"
+				if j.Reason == "scheduler_failure" || j.Reason == "runner_system_failure" || j.Reason == "runner_unsupported" {
+					v.outcome = "runner_unavailable"
+				}
+				if j.Reason == "missing_dependency_failure" {
+					v.outcome = "configuration_error"
+				}
 				return v
 			default:
 				v.outcome = "unknown"

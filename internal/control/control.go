@@ -173,6 +173,9 @@ func (s *Service) Create(ctx context.Context, input contract.CreateRun) (contrac
 	return result, err
 }
 func (s *Service) Action(ctx context.Context, id string, a contract.Action) (contract.Receipt, error) {
+	return s.action(ctx, id, a, false)
+}
+func (s *Service) action(ctx context.Context, id string, a contract.Action, auto bool) (contract.Receipt, error) {
 	// Serialize cancellation with dispatch. Never look up a replacement worker
 	// after the transaction commits. Replayed receipts skip the callback.
 	if a.Action == "cancel" {
@@ -206,8 +209,11 @@ func (s *Service) Action(ctx context.Context, id string, a contract.Action) (con
 	applied := false
 	result, err := s.Store.Apply(ctx, id, a, func(r *contract.Run, tx *sql.Tx) error {
 		applied = true
+		if !auto && a.Action != "refresh_remote" && a.Action != "remember" {
+			r.Interventions++
+		}
 		if a.Action == "remember" {
-			return s.Store.Remember(ctx, tx, *r, process.Redact(a.Params.Text, workspace.Secrets(r.Profile)))
+			return s.Store.Remember(ctx, tx, *r, a.Params.MemoryKind, a.Params.MemoryPaths, process.Redact(a.Params.Text, workspace.Secrets(r.Profile)))
 		}
 		if !slices.Contains(r.AllowedActions, a.Action) {
 			return contract.Fail("invalid_transition", "действие недоступно в текущем состоянии")
@@ -295,6 +301,10 @@ func (s *Service) Action(ctx context.Context, id string, a contract.Action) (con
 			}
 			r.RefreshOnly = false
 			r.CIDeadline = 0
+			if r.RegressionProof != "" {
+				r.Probes = slices.DeleteFunc(r.Probes, func(p contract.Probe) bool { return p.Artifact == r.RegressionProof })
+				r.RegressionProof = ""
+			}
 			r.Task += "\n\n## Уточнение\n" + a.Params.Text
 			artifact, err := s.Store.File(r.ID, "", "task", []byte(r.Task), nil)
 			if err != nil {
@@ -487,6 +497,9 @@ func (s *Service) CreateBatch(ctx context.Context, input contract.BatchRequest) 
 	return result, err
 }
 func (s *Service) Loop() {
+	done := make(chan struct{})
+	go func() { defer close(done); s.watchFeedback() }()
+	defer func() { <-done }()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {

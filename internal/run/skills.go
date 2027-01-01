@@ -18,6 +18,8 @@ func attachEvents(s *review.Signals, r contract.Run) {
 		s.Feedback = r.Feedback
 	}
 	s.Bugfix = r.Bugfix
+	s.Recheck = len(pending(r, "code_review")) > 0 || len(pending(r, "plan_review")) > 0
+	s.Stalled = r.UnchangedReviews > 0 || (r.NoProgress > 0 && r.FeedbackSource != "")
 	s.MRFeedback = r.FeedbackSource == "mr_feedback"
 	s.CIFailure = r.FeedbackSource == "ci_failure"
 	s.Repair = r.FeedbackSource == "check_failure" || r.FeedbackSource == "review"

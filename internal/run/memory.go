@@ -41,6 +41,14 @@ func (e *Engine) complete(ctx context.Context, r contract.Run, finish func(*cont
 	}
 	if !r.Profile.DisableMemory && stats != nil {
 		ids := r.Gates["checks"].Artifacts
+		for _, v := range r.Ledger {
+			if v.Stage == "code_review" && v.Status == "verified_fixed" && v.LastTarget == r.CandidateSHA && v.Evidence != "" {
+				facts = append(facts, store.Fact{Kind: "review_pattern", Text: "Verified correction at " + v.Finding.Location + " (" + v.Finding.Reviewer + ") in " + paths, Evidence: []string{v.Evidence}})
+			}
+		}
+		if r.RegressionProof != "" {
+			facts = append(facts, store.Fact{Kind: "test_strategy", Text: "Go regression on base and candidate for " + paths, Evidence: ids})
+		}
 		passed := map[string]string{}
 		for _, id := range ids {
 			a, raw, err := e.Store.Artifact(ctx, id)
@@ -116,6 +124,7 @@ func (e *Engine) complete(ctx context.Context, r contract.Run, finish func(*cont
 			return context.Canceled
 		}
 		cur.DiffStats = stats
+		cur.VerifiedAt = contract.Now()
 		return finish(cur)
 	}, facts, artifacts...)
 }

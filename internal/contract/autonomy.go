@@ -2,6 +2,7 @@ package contract
 
 import (
 	"fmt"
+	"io/fs"
 	"regexp"
 	"slices"
 	"strings"
@@ -75,10 +76,19 @@ func (p Profile) validateAutonomy() error {
 	if p.Route != "" && p.Route != "fast" && p.Route != "standard" && p.Route != "deep" {
 		return fmt.Errorf("unknown review route")
 	}
+	if p.RegressionPackage != "" && (!fs.ValidPath(p.RegressionPackage) || strings.ContainsAny(p.RegressionPackage, "\\\n\r")) {
+		return fmt.Errorf("invalid regression_package")
+	}
+	if p.Limits.ActiveSeconds < 0 || p.Limits.ActiveSeconds > 31536000 || p.Limits.InfraRetries < 0 || p.Limits.InfraRetries > 5 {
+		return fmt.Errorf("invalid active time or retry budget")
+	}
 	if p.Limits.WallSeconds < 0 || p.Limits.WallSeconds > 31536000 || p.Limits.CostUSD < 0 || p.Limits.CIRepairs < 0 {
 		return fmt.Errorf("invalid execution limits")
 	}
 	if p.GitLab != nil {
+		if n := p.GitLab.WatchSeconds; n != 0 && (n < 15 || n > 86400 || len(p.GitLab.ReviewerIDs) == 0) {
+			return fmt.Errorf("watch_seconds requires reviewer_ids and 15..86400 seconds")
+		}
 		for _, id := range p.GitLab.ReviewerIDs {
 			if id < 1 {
 				return fmt.Errorf("invalid reviewer ID")
@@ -91,7 +101,7 @@ func (p Profile) validateAutonomy() error {
 			return fmt.Errorf("invalid criterion %q", c.ID)
 		}
 		ids[c.ID] = true
-		if !c.Manual && !slices.ContainsFunc(p.Checks.Required, func(cmd Command) bool { return cmd.ID == c.Check }) {
+		if !c.Manual && !slices.ContainsFunc(p.Checks.Required, func(cmd Command) bool { return cmd.ID == c.Check && cmd.When == "" }) {
 			return fmt.Errorf("criterion %q needs a required check", c.ID)
 		}
 	}

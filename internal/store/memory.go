@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
+	"reviewloop/internal/workspace"
 	"strings"
 	"time"
 
@@ -13,12 +15,14 @@ import (
 )
 
 type Fact struct {
-	Kind     string   `json:"kind"`
-	Text     string   `json:"text"`
-	Source   string   `json:"run_id"`
-	SHA      string   `json:"sha"`
-	Evidence []string `json:"evidence"`
-	Observed string   `json:"observed_at"`
+	Dependencies map[string]string `json:"dependencies,omitempty"`
+	Environment  string            `json:"environment,omitempty"`
+	Kind         string            `json:"kind"`
+	Text         string            `json:"text"`
+	Source       string            `json:"run_id"`
+	SHA          string            `json:"sha"`
+	Evidence     []string          `json:"evidence"`
+	Observed     string            `json:"observed_at"`
 }
 
 // Do not carry facts across repositories or provider configurations.
@@ -33,6 +37,9 @@ func saveFact(ctx context.Context, tx *sql.Tx, r contract.Run, f Fact) error {
 	}
 	if len(f.Evidence) == 0 || r.Gates["checks"].SHA != r.CandidateSHA || r.Gates["code"].SHA != r.CandidateSHA {
 		return contract.Fail("evidence_stale", "Память требует актуальных проверок и ревью")
+	}
+	if f.Kind == "environment" {
+		f.Environment = contract.Digest([]any{r.Profile.Execution, r.Profile.Checks})
 	}
 	f.Source = r.ID
 	f.SHA = r.CandidateSHA
@@ -76,12 +83,59 @@ func (s *Store) Complete(ctx context.Context, id string, fn func(*contract.Run) 
 	})
 }
 
-func (s *Store) Remember(ctx context.Context, tx *sql.Tx, r contract.Run, text string) error {
+func objectID(ctx context.Context, dir, sha, path string) (string, error) {
+	if !filepath.IsLocal(path) || filepath.Clean(path) != path || path == "." || len(path) > 512 || strings.ContainsAny(path, "\r\n\x00") {
+		return "", contract.Fail("invalid_input", "invalid dependency path")
+	}
+	id, err := workspace.Git(ctx, dir, "rev-parse", "--verify", "--end-of-options", sha+":"+path)
+	if err != nil {
+		return "", contract.Fail("invalid_input", "dependency unavailable")
+	}
+	return id, nil
+}
+func CurrentFact(ctx context.Context, r contract.Run, f Fact) bool {
+	if f.Kind == "environment" && f.Environment != contract.Digest([]any{r.Profile.Execution, r.Profile.Checks}) {
+		return false
+	}
+	if f.SHA == r.BaseSHA {
+		return true
+	}
+	if len(f.Dependencies) == 0 {
+		return f.Kind == "failure" || f.Kind == "operator" || f.Kind == "project"
+	}
+	for path, oid := range f.Dependencies {
+		id, err := objectID(ctx, r.Repo, r.BaseSHA, path)
+		if err != nil || id != oid {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) Remember(ctx context.Context, tx *sql.Tx, r contract.Run, kind string, paths []string, text string) error {
+	switch kind {
+	case "":
+		kind = "operator"
+	case "operator", "architecture", "invariant", "test_strategy", "review_pattern", "failure", "environment":
+	default:
+		return contract.Fail("invalid_input", "unknown memory kind")
+	}
+	if len(paths) > 8 {
+		return contract.Fail("invalid_input", "limit dependencies to eight paths")
+	}
+	deps := map[string]string{}
+	for _, path := range paths {
+		id, err := objectID(ctx, filepath.Join(s.RunDir(r.ID), "work"), r.CandidateSHA, path)
+		if err != nil {
+			return err
+		}
+		deps[path] = id
+	}
 	text = strings.TrimSpace(text)
 	if r.Profile.DisableMemory || len(text) < 8 || len(text) > 1024 {
 		return contract.Fail("invalid_input", "Память выключена или длина записи вне 8–1024 байт")
 	}
-	return saveFact(ctx, tx, r, Fact{Kind: "operator", Text: text, Evidence: r.Gates["code"].Artifacts})
+	return saveFact(ctx, tx, r, Fact{Kind: kind, Dependencies: deps, Text: text, Evidence: r.Gates["code"].Artifacts})
 }
 
 var terms = regexp.MustCompile(`[\pL\pN_]{3,48}`)
@@ -109,7 +163,7 @@ func (s *Store) Recall(ctx context.Context, r contract.Run, query string) ([]Fac
 	} else {
 		sqlText += "ORDER BY "
 	}
-	sqlText += "m.created DESC,m.rowid DESC LIMIT 8"
+	sqlText += "m.created DESC,m.rowid DESC LIMIT 64"
 	rows, err := s.DB.QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return nil, err
@@ -132,6 +186,12 @@ func (s *Store) Recall(ctx context.Context, r contract.Run, query string) ([]Fac
 	// The DB has a single connection. Exhaust the cursor before reading evidence.
 	valid := out[:0]
 	for _, f := range out {
+		if len(valid) == 8 {
+			break
+		}
+		if !CurrentFact(ctx, r, f) {
+			continue
+		}
 		ok := len(f.Evidence) > 0
 		for _, id := range f.Evidence {
 			a, _, e := s.Artifact(ctx, id)

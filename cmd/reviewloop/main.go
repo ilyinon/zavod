@@ -99,9 +99,13 @@ func root() *cobra.Command {
 	filter := evaluation.Flags().String("case", "", "Один случай из --list")
 	repeat := evaluation.Flags().Int("repeat", 1, "Повторов")
 	listCases := evaluation.Flags().Bool("list", false, "Показать случаи без вызова моделей")
+	loop := evaluation.Flags().Bool("loop", false, "Полный цикл исправления и независимая проверка в Docker")
 	self := evaluation.Flags().Bool("self-test", false, "Проверить эталоны локально без моделей")
 	evaluation.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
 		if *listCases {
+			if *loop {
+				return c.print(evals.LoopCases())
+			}
 			return c.print(evals.Cases())
 		}
 		if *self {
@@ -117,7 +121,11 @@ func root() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		score, err := evals.Run(cmd.Context(), p, *filter, *repeat)
+		runner := evals.Run
+		if *loop {
+			runner = evals.RunLoop
+		}
+		score, err := runner(cmd.Context(), p, *filter, *repeat)
 		if err != nil {
 			if len(score.Trials) > 0 {
 				if printErr := c.print(score); printErr != nil {
@@ -131,7 +139,7 @@ func root() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			second, err := evals.Run(cmd.Context(), other, *filter, *repeat)
+			second, err := runner(cmd.Context(), other, *filter, *repeat)
 			if err != nil {
 				return err
 			}
@@ -146,7 +154,7 @@ func root() *cobra.Command {
 	repo := start.Flags().String("repo", "", "Путь к репозиторию")
 	base := start.Flags().String("base", "HEAD", "Git base ref")
 	key := start.Flags().String("key", "", "Ключ задачи")
-	bugfix := start.Flags().Bool("bugfix", false, "Require regression-first guidance for this task")
+	bugfix := start.Flags().Bool("bugfix", false, "Require a failing Go regression on base and a pass on candidate (needs regression_image)")
 	jira := start.Flags().Bool("jira", false, "Import --key and configured Confluence pages")
 	task := start.Flags().String("task", "", "Markdown задачи")
 	profile := start.Flags().String("profile", defaultProfilePath(), "JSON профиля")
@@ -221,6 +229,12 @@ func root() *cobra.Command {
 		add := command.Flags().Int("add", 0, "Дополнительный лимит")
 		jobID := command.Flags().String("job-id", "", "Идентификатор работы")
 		remote := command.Flags().Bool("remote", false, "Обновить GitLab readback")
+		var kind string
+		var memoryPaths []string
+		if name == "remember" {
+			command.Flags().StringVar(&kind, "kind", "operator", "operator, architecture, invariant, test_strategy, review_pattern, failure, environment")
+			command.Flags().StringArrayVar(&memoryPaths, "path", nil, "Зависимость записи от файла или каталога на проверенном SHA")
+		}
 		var criterion, candidate string
 		if name == "accept" {
 			command.Flags().StringVar(&criterion, "criterion", "", "Manual criterion ID")
@@ -242,6 +256,8 @@ func root() *cobra.Command {
 				revision = r.Revision
 			}
 			action := contract.Action{OperationID: c.operationID(), ExpectedRevision: revision, Action: strings.ReplaceAll(name, "-", "_")}
+			action.Params.MemoryKind = kind
+			action.Params.MemoryPaths = memoryPaths
 			action.Params.Criterion = criterion
 			action.Params.Candidate = candidate
 			action.Params.Reason = *reason

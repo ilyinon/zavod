@@ -164,6 +164,9 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 	if err != nil {
 		return err
 	}
+	if g.SyncTarget && target != r.BaseSHA {
+		return contract.Fail("evidence_stale", "target moved before push")
+	}
 	if p.TargetSHA != "" && target != p.TargetSHA && g.TargetPolicy == "require_same_target" {
 		return fmt.Errorf("target изменился")
 	}
@@ -210,11 +213,10 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 		return err
 	}
 	if remote != r.CandidateSHA {
-		askpass := filepath.Join(c.Store.RunDir(r.ID), "execution", "git-askpass.sh")
-		if err = process.Atomic(askpass, []byte("#!/bin/sh\ncase \"$1\" in *Username*) printf '%s' oauth2 ;; *) printf '%s' \"$REVIEWLOOP_GIT_TOKEN\" ;; esac\n"), 0700); err != nil {
+		env, err := gitEnvironment(c.Store.RunDir(r.ID), g)
+		if err != nil {
 			return err
 		}
-		env := process.Env(map[string]string{"GIT_ASKPASS": askpass, "GIT_TERMINAL_PROMPT": "0", "REVIEWLOOP_GIT_TOKEN": os.Getenv(g.AuthEnv), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
 		result, pushErr := process.Execute(ctx, filepath.Join(c.Store.RunDir(r.ID), "execution"), process.Request{ID: contract.ID(), Argv: []string{"git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "push", "--force-with-lease=refs/heads/" + r.Branch + ":" + p.ExpectedRemoteSHA, project.RepoURL, r.CandidateSHA + ":refs/heads/" + r.Branch}, Dir: filepath.Join(c.Store.RunDir(r.ID), "work"), Env: env, Timeout: 2 * time.Minute})
 		_ = result
 		remote, err = c.branch(ctx, g, r.Branch)
@@ -292,7 +294,7 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 	if err != nil {
 		return false, err
 	}
-	if target == "" || target != p.TargetSHA && g.TargetPolicy == "require_same_target" {
+	if target == "" || g.SyncTarget && target != r.BaseSHA || target != p.TargetSHA && g.TargetPolicy == "require_same_target" {
 		p.StaleReason = "target изменился"
 		if !r.RefreshOnly {
 			if err = c.save(ctx, r.ID, p); err != nil {
@@ -423,4 +425,13 @@ func mergePending(status string) bool {
 		return true
 	}
 	return false
+}
+
+func gitEnvironment(dir string, g *contract.GitLab) ([]string, error) {
+	askpass := filepath.Join(dir, "execution", "git-askpass.sh")
+	if err := process.Atomic(askpass, []byte("#!/bin/sh\ncase \"$1\" in *Username*) printf '%s' oauth2 ;; *) printf '%s' \"$REVIEWLOOP_GIT_TOKEN\" ;; esac\n"), 0700); err != nil {
+		return nil, err
+	}
+	env := process.Env(map[string]string{"GIT_ASKPASS": askpass, "GIT_TERMINAL_PROMPT": "0", "REVIEWLOOP_GIT_TOKEN": os.Getenv(g.AuthEnv), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+	return env, nil
 }
