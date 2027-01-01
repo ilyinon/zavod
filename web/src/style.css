@@ -1496,3 +1496,12 @@ dialog form > .budget-extension-hint {
     scroll-behavior: auto !important;
   }
 }
+
+.agent-metrics {
+  margin-top: 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.agent-metrics summary { cursor: pointer; }
+.agent-metrics table { white-space: nowrap; }
+.agent-metrics tbody tr:last-child { font-weight: 650; }

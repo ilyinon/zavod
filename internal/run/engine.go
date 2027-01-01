@@ -198,10 +198,22 @@ func (e *Engine) localGates(ctx context.Context, r contract.Run) error {
 	return workspace.Clean(ctx, filepath.Join(e.Store.RunDir(r.ID), "work"), r.CandidateSHA, r.Branch)
 }
 func (e *Engine) step(ctx context.Context, r contract.Run) error {
+	if r.RefreshOnly {
+		return e.refreshRemote(ctx, r)
+	}
 	if r.Phase == "publish" || r.Phase == "verify_delivery" {
 		if gate, ok := r.Gates["checks"]; ok && gate.Target != contract.Digest([]string{r.CandidateSHA, e.environment(r)}) {
 			return e.update(ctx, r, func(current *contract.Run) error {
+				// A ready MR from an older controller may already have been
+				// observed externally. Require explicit revalidation before spending budget.
+				if r.Phase == "verify_delivery" && r.Publication != nil && r.Publication.Ready {
+					current.Status = "attention_required"
+					current.Stop = &contract.Stop{Category: "evidence_stale", Message: "Изменилось окружение. Продолжение повторит проверки и ревью."}
+					current.Publication.Ready = false
+					return nil
+				}
 				current.Phase = "checks"
+				current.CIDeadline = 0
 				current.CheckCycle = 0
 				current.CodeRound = 0
 				current.CheckFailure = ""
@@ -310,48 +322,8 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 			return err
 		}
 		return e.phase(ctx, r, "await_ci")
-	case "await_ci":
-		deadline := time.Now().Add(time.Duration(r.Profile.Timeouts.CI) * time.Second)
-		for time.Now().Before(deadline) {
-			latest, err := e.Store.Get(ctx, r.ID)
-			if err != nil {
-				return err
-			}
-			ready, err := e.Publication.Observe(ctx, latest, false)
-			if err != nil {
-				var failure *contract.Error
-				if errors.As(err, &failure) && failure.Code == "ci_failed" {
-					return e.update(ctx, r, func(current *contract.Run) error {
-						current.CheckFailure = "CI " + failure.Message
-						current.Feedback = current.CheckFailure
-						current.Phase = "checks"
-						return nil
-					})
-				}
-				return err
-			}
-			if ready {
-				return e.phase(ctx, r, "verify_delivery")
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(5 * time.Second):
-			}
-		}
-		return contract.Fail("ci_timeout", "Истёк период ожидания CI. Resume продолжит наблюдение")
-	case "verify_delivery":
-		if err := e.localGates(ctx, r); err != nil {
-			return err
-		}
-		ready, err := e.Publication.Observe(ctx, r, true)
-		if err != nil {
-			return err
-		}
-		if !ready {
-			return e.phase(ctx, r, "await_ci")
-		}
-		return e.finishDelivery(ctx, r, "delivered")
+	case "await_ci", "verify_delivery":
+		return e.waitCI(ctx, r)
 	default:
 		return contract.Fail("invalid_transition", "неизвестная фаза "+r.Phase)
 	}
@@ -373,6 +345,7 @@ func (e *Engine) finishDelivery(ctx context.Context, r contract.Run, status stri
 		return err
 	}
 	return e.update(ctx, r, func(current *contract.Run) error {
+		current.CIDeadline = 0
 		current.Status = status
 		current.Gates["publication"] = contract.Gate{Kind: "publication", Target: r.CandidateSHA, SHA: r.CandidateSHA, Artifacts: []string{artifact.ID}, ObservedAt: contract.Now()}
 		return nil
@@ -480,11 +453,13 @@ func (e *Engine) job(ctx context.Context, r contract.Run, role, target string, r
 		if err = e.Store.Register(ctx, promptArtifact); err != nil {
 			return nil, "", err
 		}
-		final, log, callErr := e.Provider.Call(ctx, provider.Request{Job: job, Profile: r.Profile, Root: root, ExecutionDir: filepath.Join(e.Store.RunDir(r.ID), "execution"), Prompt: prompt, OnStart: func() error {
+		var usage contract.Usage
+		final, log, callErr := e.Provider.Call(ctx, provider.Request{Usage: &usage, Job: job, Profile: r.Profile, Root: root, ExecutionDir: filepath.Join(e.Store.RunDir(r.ID), "execution"), Prompt: prompt, OnStart: func() error {
 			job.Status = "running"
 			job.StartedAt = contract.Now()
 			return e.Store.StartJob(ctx, job)
 		}})
+		job.Usage = &usage
 		logArtifact, err := e.Store.File(r.ID, job.ID, "provider_log", log, e.secrets(r))
 		if err != nil {
 			return nil, "", err
@@ -557,11 +532,10 @@ func (e *Engine) job(ctx context.Context, r contract.Run, role, target string, r
 func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 	budget := "code_rounds"
 	round := r.CodeRound
-	target := contract.Digest([]string{r.InputVersion, r.PlanVersion, r.CandidateSHA, r.Gates["checks"].Target, contract.Digest(r.Profile.Models), "review-code-v1"})
+	target := reviewTarget(r, plan)
 	if plan {
 		budget = "plan_rounds"
 		round = r.PlanRound
-		target = contract.Digest([]string{r.InputVersion, r.PlanVersion, contract.Digest(r.Profile.Models), "review-plan-v1"})
 	}
 	if round == 0 {
 		var err error
@@ -591,7 +565,7 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			result, artifact, err := e.job(ctx, r, role, target, round, fmt.Sprintf("Проверь %s. Target version %s. Фокус роли %s.", map[bool]string{true: "план", false: "код"}[plan], target, role))
+			result, artifact, err := e.job(ctx, r, role, target, round, reviewPrompt(role, target, plan))
 			results <- report{role, result, artifact, err}
 		}()
 	}
@@ -653,7 +627,10 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 	}
 	// Read the live mode and persist the verdict and next phase together.
 	// A mode change can take effect while the reviewers are still working.
-	return e.update(ctx, r, func(current *contract.Run) error {
+	return e.Store.UpdateReview(ctx, r.ID, func(current *contract.Run) error {
+		if current.InputVersion != r.InputVersion || current.Status != "running" || current.Phase != r.Phase || reviewTarget(*current, plan) != target {
+			return context.Canceled
+		}
 		current.Findings = findings
 		current.Decisions = decisions
 		var blockers []contract.Finding

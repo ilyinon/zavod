@@ -145,6 +145,9 @@ reviewloop run start --repo /absolute/repo --base main --key DEMO-1 --task /abso
 reviewloop run start --repo /absolute/repo --base main --key DEMO-2 --task /absolute/task.md --profile /absolute/profile.json --publish
 reviewloop run status RUN_ID --json
 reviewloop run refresh RUN_ID --remote
+reviewloop run revalidate RUN_ID
+reviewloop run re-review RUN_ID
+reviewloop run metrics RUN_ID
 reviewloop run list --json
 reviewloop run events RUN_ID --after 0 --follow
 reviewloop run resume RUN_ID --reason "Причина устранена"
@@ -169,7 +172,7 @@ reviewloop dashboard
 
 При создании Run поле `review_mode` задаёт `strict` или `standard`. По умолчанию используется `strict`. Действие `set_review_mode` принимает `params.review_mode` до завершения ревью и сохраняется в истории. Старые Run без поля продолжают использовать стандартный режим до явного переключения.
 
-Params действий заданы явно. `resume` и `cancel` принимают `reason`, `answer` — `text` и `source_label`, `approve_plan` — `plan_version`. `publish` и `refresh_remote` используют пустой params. Действие `extend` принимает одну прибавку либо список `extensions`. Параметр `reason` необязателен. Каждая прибавка задаёт `budget` и `add` от 1 до 1000. Бюджеты `plan_rounds`, `code_rounds`, `check_cycles` относятся к Run. Для `provider_attempts` требуется `job_id`. Список должен включать бюджет, вызвавший остановку. Каждый бюджет запуска и лимит отдельной работы можно указать один раз. Все прибавки и постановка в очередь сохраняются в одной транзакции. Лимиты turns/tools относятся к отдельной попытке. После answer, approve_plan или extend Run ставится в очередь, если остальные условия продолжения соблюдены. Обычный resume оставляет содержательные blockers для соответствующего управляющего действия.
+Params действий заданы явно. `resume` и `cancel` принимают `reason`, `answer` — `text` и `source_label`, `approve_plan` — `plan_version`. `publish`, `refresh_remote`, `revalidate` и `re_review` используют пустой params. Действие `refresh_remote` только читает GitLab. Действия `revalidate` и `re_review` продолжают цикл с проверок и ревью кода соответственно. Действие `extend` принимает одну прибавку либо список `extensions`. Параметр `reason` необязателен. Каждая прибавка задаёт `budget` и `add` от 1 до 1000. Бюджеты `plan_rounds`, `code_rounds`, `check_cycles` относятся к Run. Для `provider_attempts` требуется `job_id`. Список должен включать бюджет, вызвавший остановку. Каждый бюджет запуска и лимит отдельной работы можно указать один раз. Все прибавки и постановка в очередь сохраняются в одной транзакции. Лимиты turns/tools относятся к отдельной попытке. После answer, approve_plan или extend Run ставится в очередь, если остальные условия продолжения соблюдены. Обычный resume оставляет содержательные blockers для соответствующего управляющего действия.
 
 Во время await_ci отмена Run завершает локальное наблюдение и работы контроллера. Уже созданный GitLab pipeline сохраняет собственный жизненный цикл и остаётся доступен по сохранённой ссылке.
 
@@ -200,7 +203,7 @@ CLI и HTTP вызывают общие операции `control`. Контра
 | `GET /batches/{id}` | Состояние batch и его задач |
 | `POST /batches/{id}/actions` | Pause и resume очереди |
 
-Payload действия содержит `operation_id`, `expected_revision`, `action` и `params`. Значения action для Run — `resume`, `cancel`, `answer`, `approve_plan`, `extend`, `publish`, `refresh_remote`. Для batch — `pause`, `resume`. HTTP возвращает `400` для невалидных данных, `404` для отсутствующего ресурса, `409` для конфликта, `503` при временной недоступности контроллера. Записанная команда возвращает `200` или `201` с квитанцией принятия.
+Payload действия содержит `operation_id`, `expected_revision`, `action` и `params`. Значения action для Run — `resume`, `cancel`, `answer`, `approve_plan`, `extend`, `publish`, `refresh_remote`, `revalidate`, `re_review`. Для batch — `pause`, `resume`. HTTP возвращает `400` для невалидных данных, `404` для отсутствующего ресурса, `409` для конфликта, `503` при временной недоступности контроллера. Записанная команда возвращает `200` или `201` с квитанцией принятия.
 
 Run snapshot содержит `id`, `key`, `phase`, `status`, `revision`, `input_version`, `candidate_sha`, `gates`, `budgets`, `stop`, `allowed_actions`, `active_jobs`, `publication`, `readiness`, `updated_at`. `stop` при остановке содержит `category`, `message`, `job_id`, нужные доказательства и следующую допустимую операцию.
 

@@ -24,6 +24,7 @@ import {
   type Run,
   type Snapshot,
 } from "./api";
+import { AgentMetrics } from "./AgentMetrics";
 import { Badge } from "./Badge";
 import { ArtifactView } from "./ArtifactView";
 import { Icon, type IconName } from "./Icon";
@@ -46,6 +47,8 @@ const actionLabels: Record<string, string> = {
   extend: "Расширить бюджет",
   publish: "Опубликовать",
   refresh_remote: "Обновить GitLab",
+  revalidate: "Повторить проверки и ревью",
+  re_review: "Повторить ревью кода",
 };
 const budgetLabels: Record<string, string> = {
   plan_rounds: "План",
@@ -208,7 +211,6 @@ function RunOverview({ run, onAction, onNode }: {
           <span className="branch-chip" title={run.branch}><Icon name="branch" size={14} /><code>{run.branch}</code></span>
           <code className="sha-chip" title={run.candidate_sha}>{run.candidate_sha.slice(0, 12)}</code>
           <span>Выполнение на хосте</span>
-          <span>Стоимость неизвестна</span>
           {run.allowed_actions.includes("set_review_mode") ? (
             <button className="run-control" onClick={() => onAction("set_review_mode")}>
               <Icon name="review" size={14} /> Режим ревью · {modeLabel}
@@ -217,8 +219,10 @@ function RunOverview({ run, onAction, onNode }: {
             <span>Ревью · {modeLabel}</span>
           )}
         </div>
+        {showDetails && <AgentMetrics key={run.id} id={run.id} />}
         <pre className="document">{run.task_text}</pre>
       </div>
+      {run.publication?.stale_reason && <p role="status" className="error">{run.publication.stale_reason}</p>}
       {run.stop && <RunStop run={run} onNode={onNode} />}
       {availableActions.length > 0 && (
         <div className="actions run-actions">
@@ -787,6 +791,9 @@ function ActionForm({
         mutation.mutate(params);
       }}
     >
+      {(action === "revalidate" || action === "re_review") && (
+        <p>Запуск продолжится с расходом бюджета. Если включена публикация, контроллер сможет обновить MR.</p>
+      )}
       {action === "set_review_mode" && (
         <>
           <ReviewModeField initial={run.review_mode ?? "standard"} />
@@ -1235,6 +1242,7 @@ function Publication({ run }: { run: Run }) {
               {p?.pipeline_id ? `#${p.pipeline_id} · ${p.status}` : "Ожидается"}
             </td>
           </tr>
+          {p?.merge_status && <tr><td>GitLab</td><td>{p.merge_status}</td></tr>}
           {Object.entries(p?.jobs ?? {}).map(([name, status]) => (
             <tr key={name}>
               <td>

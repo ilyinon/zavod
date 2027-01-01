@@ -23,6 +23,11 @@ test("real controller, plan approval, graph and verified local result", async ({
   await expect(modeToggle).toBeHidden();
   await detailsToggle.click();
   await expect(detailsToggle).toHaveAttribute("aria-expanded", "true");
+  const metrics = page.getByText(/Статистика агентов · попыток/);
+  await expect(metrics).toContainText("вход 50 · выход 50");
+  await metrics.click();
+  await expect(page.getByRole("table", { name: "Статистика агентов по ролям" })).toBeVisible();
+  await metrics.click();
   await modeToggle.click();
   const mode = page.getByRole("dialog");
   await mode.getByRole("combobox", { name: "Режим ревью" }).selectOption("standard");

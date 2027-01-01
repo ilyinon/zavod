@@ -14,7 +14,6 @@ import (
 	"unicode/utf8"
 
 	"reviewloop/internal/contract"
-	"reviewloop/internal/process"
 	runengine "reviewloop/internal/run"
 	"reviewloop/internal/store"
 	"reviewloop/internal/workspace"
@@ -127,7 +126,14 @@ func (s *Service) Create(ctx context.Context, input contract.CreateRun) (contrac
 	return result, err
 }
 func (s *Service) Action(ctx context.Context, id string, a contract.Action) (contract.Receipt, error) {
+	// Serialize cancellation with dispatch. Never look up a replacement worker
+	// after the transaction commits. Replayed receipts skip the callback.
+	if a.Action == "cancel" {
+		s.mu.Lock()
+	}
+	applied := false
 	result, err := s.Store.Apply(ctx, id, a, func(r *contract.Run, tx *sql.Tx) error {
+		applied = true
 		if !slices.Contains(r.AllowedActions, a.Action) {
 			return contract.Fail("invalid_transition", "действие недоступно в текущем состоянии")
 		}
@@ -144,6 +150,9 @@ func (s *Service) Action(ctx context.Context, id string, a contract.Action) (con
 			r.Status = "cancelled"
 			r.Stop = &contract.Stop{Category: "cancelled", Message: a.Params.Reason}
 		case "resume":
+			if r.Stop != nil && r.Stop.Category == "ci_timeout" {
+				r.CIDeadline = 0
+			}
 			if strings.TrimSpace(a.Params.Reason) == "" {
 				return contract.Fail("invalid_input", "нужна причина продолжения")
 			}
@@ -171,6 +180,8 @@ func (s *Service) Action(ctx context.Context, id string, a contract.Action) (con
 			if strings.TrimSpace(a.Params.Text) == "" || !utf8.ValidString(a.Params.Text) {
 				return contract.Fail("invalid_input", "пустое уточнение")
 			}
+			r.RefreshOnly = false
+			r.CIDeadline = 0
 			r.Task += "\n\n## Уточнение\n" + a.Params.Text
 			artifact, err := s.Store.File(r.ID, "", "task", []byte(r.Task), nil)
 			if err != nil {
@@ -212,38 +223,51 @@ func (s *Service) Action(ctx context.Context, id string, a contract.Action) (con
 			r.Publish = true
 			r.Status = "queued"
 			r.Phase = "publish"
+		case "revalidate", "re_review":
+			if a.Action == "re_review" && !s.Engine.ChecksCurrent(*r) {
+				return contract.Fail("evidence_stale", "Сначала повторите локальные проверки")
+			}
+			r.RefreshOnly = false
+			r.CIDeadline = 0
+			r.Status = "queued"
+			r.CodeRound = 0
+			r.Phase = "code_review"
+			delete(r.Gates, "publication")
+			delete(r.Gates, "code")
+			if r.Publication != nil {
+				r.Publication.Ready = false
+				r.Publication.StaleReason = ""
+			}
+			if a.Action == "revalidate" {
+				r.Phase = "checks"
+				r.CheckCycle = 0
+				r.CheckFailure = ""
+				delete(r.Gates, "checks")
+			}
 		case "refresh_remote":
+			r.RefreshOnly = true
 			r.Status = "queued"
 			r.Phase = "verify_delivery"
 		}
 		return nil
 	})
-	if err != nil {
+	// answer is only available on stopped runs. Execute settles any old
+	// processes before starting queued work, including after resume.
+	if a.Action != "cancel" {
 		return result, err
 	}
-	if a.Action == "cancel" || a.Action == "answer" {
-		s.mu.Lock()
-		current, ok := s.active[id]
-		if ok {
-			current.cancel()
-		}
-		s.mu.Unlock()
-		if ok {
-			select {
-			case <-current.done:
-			case <-ctx.Done():
-				return result, ctx.Err()
-			}
-		}
+	current, ok := s.active[id]
+	s.mu.Unlock()
+	if err != nil || !applied || !ok {
+		return result, err
 	}
-	if a.Action == "resume" {
-		settleCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		if err = process.Settle(settleCtx, filepath.Join(s.Store.RunDir(id), "execution")); err != nil {
-			return result, err
-		}
+	current.cancel()
+	select {
+	case <-current.done:
+		return result, nil
+	case <-ctx.Done():
+		return result, ctx.Err()
 	}
-	return result, nil
 }
 
 func (s *Service) extendBudgets(ctx context.Context, tx *sql.Tx, r *contract.Run, a contract.Action) error {
@@ -363,38 +387,31 @@ func (s *Service) Loop() {
 	}
 }
 func (s *Service) schedule() {
-	snapshot, err := s.Store.Snapshot(s.ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil || len(s.active) >= s.MaxRuns {
+		return
+	}
+	queue, err := s.Store.Queue(s.ctx)
 	if err != nil {
 		return
 	}
-	batches := map[string]contract.Batch{}
-	for _, b := range snapshot.Batches {
-		batches[b.ID] = b
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := len(snapshot.Runs) - 1; i >= 0; i-- {
-		r := snapshot.Runs[i]
-		if r.Status != "queued" {
-			continue
-		}
+	for _, item := range queue {
+		r := item.Run
 		if _, ok := s.active[r.ID]; ok {
 			continue
 		}
 		if len(s.active) >= s.MaxRuns {
 			return
 		}
-		if b, ok := batches[r.BatchID]; ok {
-			if b.Paused {
-				continue
-			}
+		if r.BatchID != "" {
 			count := 0
 			for _, a := range s.active {
-				if a.run.BatchID == b.ID {
+				if a.run.BatchID == r.BatchID {
 					count++
 				}
 			}
-			if count >= b.Parallelism {
+			if count >= item.Parallelism {
 				continue
 			}
 		}

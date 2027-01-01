@@ -74,6 +74,10 @@ func (s *Server) Handler() http.Handler {
 		result, err := s.Service.Action(r.Context(), r.PathValue("id"), action)
 		respond(w, result, err)
 	})
+	mux.HandleFunc("GET /api/v1/runs/{id}/metrics", func(w http.ResponseWriter, r *http.Request) {
+		metrics, err := s.Service.Store.Metrics(r.Context(), r.PathValue("id"))
+		respond(w, metrics, err)
+	})
 	mux.HandleFunc("GET /api/v1/runs/{id}/jobs", func(w http.ResponseWriter, r *http.Request) {
 		result, err := s.Service.Store.Jobs(r.Context(), r.PathValue("id"))
 		if r.URL.Query().Has("at_sequence") {
