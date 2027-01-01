@@ -443,6 +443,14 @@ func (e *Engine) jobWith(ctx context.Context, r contract.Run, role, target strin
 				if readErr != nil {
 					return nil, "", readErr
 				}
+				var check struct {
+					Tests     *testSummary     `json:"tests"`
+					Command   contract.Command `json:"command"`
+					Candidate string           `json:"candidate_sha"`
+				}
+				if json.Unmarshal(data, &check) == nil && check.Tests != nil && check.Tests.Error == "" {
+					data, _ = json.Marshal(check)
+				}
 				fmt.Fprintf(&inputs, "\n## Checks\n%s\n", data)
 			}
 		}
@@ -833,12 +841,23 @@ func (e *Engine) commands(ctx context.Context, r contract.Run, commands []contra
 		for i, arg := range command.Argv {
 			argv[i] = strings.NewReplacer("{run_id}", r.ID, "{work_dir}", filepath.Join(e.Store.RunDir(r.ID), "work"), "{run_dir}", e.Store.RunDir(r.ID)).Replace(arg)
 		}
+		goTest := required && command.GoTest()
+		if goTest {
+			argv = testArgs(argv)
+		}
 		result, runErr := process.Execute(ctx, filepath.Join(e.Store.RunDir(r.ID), "execution"), process.Request{ID: contract.ID(), Argv: argv, Dir: filepath.Join(e.Store.RunDir(r.ID), "work"), Env: env, Redactions: secrets, Timeout: time.Duration(r.Profile.Timeouts.Check) * time.Second})
+		var summary *testSummary
+		if goTest {
+			value := summarizeTests(result.Output, command.RequiredTests)
+			summary = &value
+		}
 		data, _ := json.Marshal(struct {
+			Tests     *testSummary     `json:"tests,omitempty"`
+			Effective []string         `json:"effective_argv"`
 			Command   contract.Command `json:"command"`
 			Candidate string           `json:"candidate_sha"`
 			Result    process.Result   `json:"result"`
-		}{command, r.CandidateSHA, result})
+		}{summary, argv, command, r.CandidateSHA, result})
 		artifact, err := e.Store.File(r.ID, "", "check:"+command.ID, data, append(secrets, e.secrets(r)...))
 		if err != nil {
 			return err
@@ -854,6 +873,12 @@ func (e *Engine) commands(ctx context.Context, r contract.Run, commands []contra
 		}
 		if required {
 			patterns := append([]string{`(?im)(?:\b[1-9][0-9]*\s+skipped\b|^\s*(?:--- )?SKIP\b|\bskipped=[1-9])`}, command.SkipPatterns...)
+			if goTest {
+				if summary.Error != "" {
+					return fmt.Errorf("%s: %s (artifact %s)", command.ID, summary.Error, artifact.ID)
+				}
+				patterns = command.SkipPatterns
+			}
 			for _, pattern := range patterns {
 				if regexp.MustCompile(pattern).MatchString(result.Output) {
 					return fmt.Errorf("пропущены тесты в %s: %s", command.ID, pattern)

@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"time"
 
 	"reviewloop/internal/contract"
@@ -60,6 +61,7 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 			return err
 		}
 	}
+	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -74,10 +76,16 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 		if poll.Err() != nil {
 			return timeout
 		}
+		delay := 5 * time.Second
 		if err != nil {
 			var failure *contract.Error
 			if errors.As(err, &failure) && failure.Code == "ci_failed" {
 				return e.update(ctx, r, func(cur *contract.Run) error {
+					signature := contract.Digest([]string{r.CandidateSHA, failure.Message})
+					if cur.LastCIFailure == signature {
+						return contract.Fail("ci_repeated", "Same CI failure on unchanged SHA")
+					}
+					cur.LastCIFailure = signature
 					cur.CIDeadline = 0
 					cur.CheckFailure = "CI " + failure.Message
 					cur.Feedback = cur.CheckFailure
@@ -85,7 +93,13 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 					return nil
 				})
 			}
-			return err
+			if failure == nil || failure.Code != "ci_transient" {
+				return err
+			}
+			delay = backoff/2 + rand.N(backoff/2)
+			backoff = min(30*time.Second, backoff*2)
+		} else {
+			backoff = time.Second
 		}
 		if ready {
 			if verify {
@@ -99,9 +113,9 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 				return ctx.Err()
 			}
 			return timeout
-		case <-time.After(5 * time.Second):
+		case <-time.After(delay):
 		}
-		if verify {
+		if verify && err == nil {
 			return e.phase(ctx, r, "await_ci")
 		}
 	}

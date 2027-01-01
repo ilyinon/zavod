@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,7 +30,7 @@ func TestCIFailureRedactedBeforePersistence(t *testing.T) {
 	t.Setenv("REVIEWLOOP_TEST_MODEL", secrets[1])
 	t.Setenv("REVIEWLOOP_TEST_EXEC", secrets[2])
 	r := contract.Run{ID: contract.ID(), Branch: "reviewloop/test", CandidateSHA: "candidate", Phase: "await_ci", Status: "running", InputVersion: "inputs", Publication: &contract.Publication{UserID: 7, MRIID: 11, TargetSHA: "target"}}
-	r.Profile.GitLab = &contract.GitLab{BaseURL: "https://gitlab.fixture", ProjectID: 42, AuthEnv: "REVIEWLOOP_TEST_GITLAB", TargetBranch: "main", PipelineKind: "branch", TargetPolicy: "require_same_target"}
+	r.Profile.GitLab = &contract.GitLab{RequiredJobs: []string{"unit"}, BaseURL: "https://gitlab.fixture", ProjectID: 42, AuthEnv: "REVIEWLOOP_TEST_GITLAB", TargetBranch: "main", PipelineKind: "branch", TargetPolicy: "require_same_target"}
 	r.Profile.Connections = map[string]contract.Connection{"model": {AuthEnv: "REVIEWLOOP_TEST_MODEL"}}
 	r.Profile.Execution.SecretEnv = map[string]string{"EXEC": "REVIEWLOOP_TEST_EXEC"}
 	r.Profile.Timeouts.CI = 1
@@ -41,7 +42,7 @@ func TestCIFailureRedactedBeforePersistence(t *testing.T) {
 		var body string
 		switch req.URL.Path {
 		case "/api/v4/projects/42/merge_requests/11":
-			body = `{"iid":11,"project_id":42,"source_branch":"reviewloop/test","target_branch":"main","state":"opened","sha":"candidate","web_url":"https://gitlab.fixture/mr/11","author":{"id":7}}`
+			body = `{"iid":11,"source_project_id":42,"target_project_id":42,"project_id":42,"source_branch":"reviewloop/test","target_branch":"main","state":"opened","sha":"candidate","web_url":"https://gitlab.fixture/mr/11","author":{"id":7}}`
 		case "/api/v4/projects/42/repository/branches/reviewloop/test":
 			body = `{"commit":{"id":"candidate"}}`
 		case "/api/v4/projects/42/repository/branches/main":
@@ -50,8 +51,10 @@ func TestCIFailureRedactedBeforePersistence(t *testing.T) {
 			body = `[{"id":25,"sha":"candidate","ref":"reviewloop/test","status":"failed"}]`
 		case "/api/v4/projects/42/pipelines/25":
 			body = `{"id":25,"sha":"candidate","ref":"reviewloop/test","status":"failed"}`
+		case "/api/v4/projects/42/pipelines/25/bridges":
+			body = "[]"
 		case "/api/v4/projects/42/pipelines/25/jobs":
-			body = `[{"id":101,"name":"unit","status":"failed"}]`
+			body = `[{"id":101,"pipeline":{"id":25},"name":"unit","status":"failed"}]`
 		case "/api/v4/projects/42/jobs/101/trace":
 			body = strings.Join(secrets, " ")
 		default:
@@ -68,6 +71,10 @@ func TestCIFailureRedactedBeforePersistence(t *testing.T) {
 	}
 	if current.Phase != "checks" || !strings.Contains(current.CheckFailure, "[REDACTED]") {
 		t.Fatalf("missing CI feedback %+v", current)
+	}
+	var failure *contract.Error
+	if err := engine.step(ctx, r); !errors.As(err, &failure) || failure.Code != "ci_repeated" {
+		t.Fatalf("duplicate repair: %v", err)
 	}
 	events, err := db.Events(ctx, 0, r.ID, 1000)
 	if err != nil {

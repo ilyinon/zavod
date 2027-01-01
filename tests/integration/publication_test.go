@@ -90,7 +90,7 @@ func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
 			if err != nil {
 				t.Error(err)
 			}
-			mr = &publication.MR{IID: 11, ProjectID: 42, Source: input.Source, Target: input.Target, State: "opened", SHA: sha, URL: origin + "/project/-/merge_requests/11", Title: input.Title, Draft: true, MergeStatus: "draft_status"}
+			mr = &publication.MR{IID: 11, SourceProjectID: 42, TargetProjectID: 42, ProjectID: 42, Source: input.Source, Target: input.Target, State: "opened", SHA: sha, URL: origin + "/project/-/merge_requests/11", Title: input.Title, Draft: true, MergeStatus: "draft_status"}
 			mr.Author.ID = 7
 			created++
 			w.WriteHeader(503)

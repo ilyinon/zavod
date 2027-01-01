@@ -60,6 +60,7 @@
     "required": [
       {
         "id": "unit",
+        "kind": "go_test_json",
         "argv": [
           "go",
           "test",

@@ -30,10 +30,21 @@ type Model struct {
 	Model           string   `json:"model"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
 }
+type TestName struct {
+	Package string `json:"package"`
+	Test    string `json:"test"`
+}
+
+func (c Command) GoTest() bool {
+	return len(c.Argv) >= 2 && (c.Argv[0] == "go" || strings.HasSuffix(c.Argv[0], "/go")) && c.Argv[1] == "test"
+}
+
 type Command struct {
-	ID           string   `json:"id"`
-	Argv         []string `json:"argv"`
-	SkipPatterns []string `json:"skip_patterns,omitempty"`
+	RequiredTests []TestName `json:"required_tests,omitempty"`
+	Kind          string     `json:"kind,omitempty"`
+	ID            string     `json:"id"`
+	Argv          []string   `json:"argv"`
+	SkipPatterns  []string   `json:"skip_patterns,omitempty"`
 }
 
 // SkillTopic opts a named, operator-provided SKILL.md into selected roles.
@@ -84,14 +95,20 @@ type Profile struct {
 	ContextFiles []string `json:"context_files"`
 	GitLab       *GitLab  `json:"gitlab,omitempty"`
 }
+type JobScope struct {
+	ProjectID  int      `json:"project_id"`
+	BridgePath []string `json:"bridge_path"`
+	Name       string   `json:"name,omitempty"`
+}
 type GitLab struct {
-	BaseURL      string   `json:"base_url"`
-	ProjectID    int      `json:"project_id"`
-	AuthEnv      string   `json:"auth_env"`
-	TargetBranch string   `json:"target_branch"`
-	RequiredJobs []string `json:"required_jobs"`
-	PipelineKind string   `json:"pipeline_kind"`
-	TargetPolicy string   `json:"target_policy"`
+	JobScopes    map[string]JobScope `json:"job_scopes,omitempty"`
+	BaseURL      string              `json:"base_url"`
+	ProjectID    int                 `json:"project_id"`
+	AuthEnv      string              `json:"auth_env"`
+	TargetBranch string              `json:"target_branch"`
+	RequiredJobs []string            `json:"required_jobs"`
+	PipelineKind string              `json:"pipeline_kind"`
+	TargetPolicy string              `json:"target_policy"`
 }
 
 func Decode(data []byte, target any) error {
@@ -161,13 +178,21 @@ func (p Profile) Validate(publish bool) error {
 	if len(p.Checks.Required) == 0 {
 		return fmt.Errorf("checks.required должен содержать команду")
 	}
-	for _, list := range [][]Command{p.Checks.Setup, p.Checks.Before, p.Checks.Required, p.Checks.After} {
+	for phase, list := range [][]Command{p.Checks.Setup, p.Checks.Before, p.Checks.Required, p.Checks.After} {
 		seen := map[string]bool{}
 		for _, command := range list {
 			if command.ID == "" || seen[command.ID] || len(command.Argv) == 0 || command.Argv[0] == "" {
 				return fmt.Errorf("неверный или повторный id/argv проверки %q", command.ID)
 			}
 			seen[command.ID] = true
+			if command.Kind != "" && command.Kind != "go_test_json" || (len(command.RequiredTests) > 0 || command.Kind != "") && (phase != 2 || !command.GoTest()) {
+				return fmt.Errorf("go_test_json requires a direct required go test command")
+			}
+			for _, id := range command.RequiredTests {
+				if id.Package == "" || id.Test == "" {
+					return fmt.Errorf("missing required package/test")
+				}
+			}
 			for _, arg := range command.Argv {
 				if strings.ContainsRune(arg, 0) {
 					return fmt.Errorf("NUL в argv")
@@ -209,6 +234,23 @@ func (p Profile) Validate(publish bool) error {
 		g := p.GitLab
 		if g == nil || g.ProjectID < 1 || g.AuthEnv == "" || g.TargetBranch == "" || len(g.RequiredJobs) == 0 {
 			return fmt.Errorf("для публикации требуется полный профиль gitlab с required_jobs")
+		}
+		names := map[string]bool{}
+		for _, name := range g.RequiredJobs {
+			if strings.TrimSpace(name) == "" || names[name] {
+				return fmt.Errorf("invalid required job")
+			}
+			names[name] = true
+		}
+		for name, scope := range g.JobScopes {
+			if !names[name] || scope.ProjectID < 1 || scope.BridgePath == nil {
+				return fmt.Errorf("invalid job scope %q", name)
+			}
+			for _, bridge := range scope.BridgePath {
+				if strings.TrimSpace(bridge) == "" {
+					return fmt.Errorf("empty bridge")
+				}
+			}
 		}
 		if err := URL(g.BaseURL); err != nil {
 			return err

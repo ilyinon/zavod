@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,18 +51,32 @@ func (c *Client) request(ctx context.Context, g *contract.GitLab, method, path s
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		if method == "GET" && ctx.Err() == nil {
+			return contract.Fail("ci_transient", err.Error())
+		}
 		return err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20+1))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := fmt.Sprintf("GitLab HTTP %d", resp.StatusCode)
+		if method == "GET" && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
+			return contract.Fail("ci_transient", msg)
+		}
+		return fmt.Errorf("%s", msg)
+	}
+	limit := int64(4 << 20)
+	if _, ok := out.(*[]byte); ok {
+		limit = 32 << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
+		if method == "GET" {
+			return contract.Fail("ci_transient", err.Error())
+		}
 		return err
 	}
-	if len(data) > 4<<20 {
-		return fmt.Errorf("слишком большой ответ GitLab")
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("GitLab HTTP %d", resp.StatusCode)
+	if int64(len(data)) > limit {
+		return contract.Fail("ci_unknown", "GitLab response too large")
 	}
 	if out != nil {
 		if raw, ok := out.(*[]byte); ok {
@@ -74,17 +90,19 @@ func (c *Client) request(ctx context.Context, g *contract.GitLab, method, path s
 func projectPath(g *contract.GitLab) string { return "/projects/" + strconv.Itoa(g.ProjectID) }
 
 type MR struct {
-	IID         int    `json:"iid"`
-	ProjectID   int    `json:"project_id"`
-	Source      string `json:"source_branch"`
-	Target      string `json:"target_branch"`
-	State       string `json:"state"`
-	SHA         string `json:"sha"`
-	URL         string `json:"web_url"`
-	Title       string `json:"title"`
-	Draft       bool   `json:"draft"`
-	MergeStatus string `json:"detailed_merge_status"`
-	Author      struct {
+	SourceProjectID int    `json:"source_project_id"`
+	TargetProjectID int    `json:"target_project_id"`
+	IID             int    `json:"iid"`
+	ProjectID       int    `json:"project_id"`
+	Source          string `json:"source_branch"`
+	Target          string `json:"target_branch"`
+	State           string `json:"state"`
+	SHA             string `json:"sha"`
+	URL             string `json:"web_url"`
+	Title           string `json:"title"`
+	Draft           bool   `json:"draft"`
+	MergeStatus     string `json:"detailed_merge_status"`
+	Author          struct {
 		ID int `json:"id"`
 	} `json:"author"`
 }
@@ -162,7 +180,7 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 		return fmt.Errorf("ветка уже связана с MR другого запуска")
 	}
 	for _, mr := range existing {
-		if mr.Author.ID != user.ID || mr.ProjectID != g.ProjectID {
+		if mr.Source != r.Branch || mr.Target != g.TargetBranch || mr.State != "opened" || mr.Author.ID != user.ID || mr.ProjectID != g.ProjectID || mr.SourceProjectID != g.ProjectID || mr.TargetProjectID != g.ProjectID || mr.IID < 1 || mr.Author.ID < 1 {
 			return fmt.Errorf("MR принадлежит другому владельцу")
 		}
 		if p.MRIID != 0 && p.MRIID != mr.IID {
@@ -237,17 +255,21 @@ func (c *Client) readMR(ctx context.Context, r contract.Run, p *contract.Publica
 	if err != nil {
 		return mr, err
 	}
-	if mr.ProjectID != g.ProjectID || mr.IID != p.MRIID || mr.Author.ID != p.UserID || mr.Source != r.Branch || mr.Target != g.TargetBranch || mr.State != "opened" || mr.SHA != r.CandidateSHA || !sameOrigin(mr.URL, g.BaseURL) {
+	if mr.ProjectID != g.ProjectID || mr.SourceProjectID != g.ProjectID || mr.TargetProjectID != g.ProjectID || mr.IID < 1 || mr.Author.ID < 1 || mr.IID != p.MRIID || mr.Author.ID != p.UserID || mr.Source != r.Branch || mr.Target != g.TargetBranch || mr.State != "opened" || mr.SHA != r.CandidateSHA || !sameOrigin(mr.URL, g.BaseURL) {
 		return mr, fmt.Errorf("MR identity, владелец или SHA не совпадает")
 	}
 	return mr, nil
 }
 func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool, error) {
+	return c.observe(ctx, r, ready, true)
+}
+func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bool) (bool, error) {
 	g := r.Profile.GitLab
 	p := r.Publication
 	if p == nil || g == nil {
 		return false, fmt.Errorf("отсутствует публикация")
 	}
+	p.Ready = false
 	mr, err := c.readMR(ctx, r, p)
 	if err != nil {
 		return false, err
@@ -256,20 +278,32 @@ func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool,
 	p.MergeStatus = mr.MergeStatus
 	p.StaleReason = ""
 	sha, err := c.branch(ctx, g, r.Branch)
-	if err != nil || sha != r.CandidateSHA {
+	if err != nil {
+		return false, err
+	}
+	if sha != r.CandidateSHA {
 		return false, fmt.Errorf("source SHA изменился")
 	}
 	target, err := c.branch(ctx, g, g.TargetBranch)
 	if err != nil {
 		return false, err
 	}
-	if target != p.TargetSHA && g.TargetPolicy == "require_same_target" {
-		return false, fmt.Errorf("target изменился")
+	if target == "" || target != p.TargetSHA && g.TargetPolicy == "require_same_target" {
+		p.StaleReason = "target изменился"
+		if !r.RefreshOnly {
+			if err = c.save(ctx, r.ID, p); err != nil {
+				return false, err
+			}
+		}
+		return false, contract.Fail("evidence_stale", p.StaleReason)
 	}
-	var pipelines []Pipeline
-	if err = c.request(ctx, g, "GET", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID)+"/pipelines?per_page=100", nil, &pipelines); err != nil {
+	p.Evidence = nil
+	p.Outcome = "pending"
+	pipelines, err := pages[Pipeline](ctx, c, g, projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID)+"/pipelines")
+	if err != nil {
 		return false, err
 	}
+	slices.SortFunc(pipelines, newestFirst)
 	var chosen *Pipeline
 	for i := range pipelines {
 		pipeline := &pipelines[i]
@@ -303,7 +337,7 @@ func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool,
 	if err = c.request(ctx, g, "GET", projectPath(g)+"/pipelines/"+strconv.Itoa(expected.ID), nil, chosen); err != nil {
 		return false, err
 	}
-	if chosen.ID != expected.ID || chosen.SHA != expected.SHA || (g.PipelineKind == "branch" && chosen.Ref != r.Branch) {
+	if chosen.ID < 1 || g.PipelineKind == "merged_result" && chosen.Source != "merge_request_event" || chosen.ID != expected.ID || chosen.SHA != expected.SHA || (g.PipelineKind == "branch" && chosen.Ref != r.Branch) {
 		return false, contract.Fail("evidence_stale", "GitLab вернул другой pipeline или SHA")
 	}
 	p.PipelineID = chosen.ID
@@ -312,47 +346,32 @@ func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool,
 	p.Status = chosen.Status
 	p.Jobs = nil
 	p.ObservedAt = contract.Now()
-	if !r.RefreshOnly && (chosen.Status == "failed" || chosen.Status == "canceled") {
-		p.Ready = false
+	jobs, err := c.graph(ctx, g, *chosen)
+	if err != nil {
+		var ce *contract.Error
+		if errors.As(err, &ce) && ce.Code == "ci_graph_pending" {
+			return false, c.save(ctx, r.ID, p)
+		}
+		return false, err
+	}
+	v := selectJobs(g, *chosen, jobs)
+	p.Jobs = v.states
+	p.Evidence = v.evidence
+	p.Outcome = v.outcome
+	all := v.outcome == "passed"
+	if !r.RefreshOnly && !all {
 		if err = c.save(ctx, r.ID, p); err != nil {
 			return false, err
 		}
-		secrets := workspace.Secrets(r.Profile)
-		summary := fmt.Sprintf("CI %s: pipeline %d", chosen.Status, chosen.ID)
-		var jobs []pipelineJob
-		if err = c.request(ctx, g, "GET", fmt.Sprintf("%s/pipelines/%d/jobs?include_retried=false&per_page=100", projectPath(g), chosen.ID), nil, &jobs); err != nil {
-			return false, err
+		switch v.outcome {
+		case "code_failure":
+			return false, c.failure(ctx, r, v.failed)
+		case "pending":
+			return false, nil
+		default:
+			return false, contract.Fail("ci_"+v.outcome, "GitLab CI: "+v.outcome)
 		}
-		for _, job := range jobs {
-			if job.Status != "failed" {
-				continue
-			}
-			var trace []byte
-			if err = c.request(ctx, g, "GET", fmt.Sprintf("%s/jobs/%d/trace", projectPath(g), job.ID), nil, &trace); err != nil {
-				return false, err
-			}
-			trace = []byte(process.Redact(string(trace), secrets))
-			if len(trace) > 64<<10 {
-				trace = trace[:64<<10]
-				trace = append(trace, []byte("\n[truncated]")...)
-			}
-			summary += "\nJob " + job.Name + "\n" + string(trace)
-		}
-		summary = process.Redact(summary, secrets)
-		artifact, err := c.Store.File(r.ID, "", "ci_failure", []byte(summary), secrets)
-		if err != nil {
-			return false, err
-		}
-		if err = c.Store.Register(ctx, artifact); err != nil {
-			return false, err
-		}
-		return false, &contract.Error{Code: "ci_failed", Message: summary, Details: artifact.ID}
 	}
-	states, all, err := c.requiredJobs(ctx, g, *chosen)
-	if err != nil {
-		return false, err
-	}
-	p.Jobs = states
 	if r.RefreshOnly {
 		p.Ready = all && !mr.Draft && mergeAllowed(mr.MergeStatus)
 		return p.Ready, nil
@@ -362,17 +381,14 @@ func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool,
 			return false, c.save(ctx, r.ID, p)
 		}
 		if mr.Draft {
+			if !canWrite {
+				return false, c.save(ctx, r.ID, p)
+			}
 			title := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(mr.Title, "Draft:"), "WIP:"))
 			if err = c.request(ctx, g, "PUT", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), map[string]any{"title": title}, nil); err != nil {
 				return false, err
 			}
-			mr, err = c.readMR(ctx, r, p)
-			if err != nil {
-				return false, err
-			}
-			if mr.Draft {
-				return false, fmt.Errorf("MR остался draft")
-			}
+			return c.observe(ctx, r, ready, false)
 		}
 		p.MergeStatus = mr.MergeStatus
 		if mergePending(mr.MergeStatus) {
