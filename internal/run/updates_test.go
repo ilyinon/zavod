@@ -117,6 +117,23 @@ func TestRefreshRequirementPreservesClarification(t *testing.T) {
 	if ok, err := e.refreshDocuments(ctx, after, []contract.Document{next}); ok || err != nil {
 		t.Fatal(err)
 	}
+	after.Profile.Sources = &contract.Sources{Related: true}
+	linked := contract.Document{Kind: "related", ID: "b", URL: "https://jira.example/b", Updated: "2", Body: "linked", Hash: contract.Hash([]byte("linked"))}
+	if ok, err := e.refreshDocuments(ctx, after, []contract.Document{next, linked}); !ok || err != nil {
+		t.Fatal(err)
+	}
+	after, err = db.Get(ctx, r.ID)
+	if err != nil || len(after.InputArtifacts) != 3 {
+		t.Fatal(after, err)
+	}
+	after.Profile.Sources = &contract.Sources{Related: true}
+	if ok, err := e.refreshDocuments(ctx, after, []contract.Document{next}); !ok || err != nil {
+		t.Fatal(err)
+	}
+	after, err = db.Get(ctx, r.ID)
+	if err != nil || len(after.InputArtifacts) != 2 || after.Task != "new plus clarification" {
+		t.Fatal(after, err)
+	}
 	next.ID = "other"
 	if _, err := e.refreshDocuments(ctx, after, []contract.Document{next}); err == nil {
 		t.Fatal("document identity changed")

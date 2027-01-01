@@ -44,7 +44,7 @@ func checkSources(ctx context.Context, r contract.Run) error {
 	for i := range current {
 		current[i].Body = ""
 	}
-	if contract.Digest(current) != contract.Digest(r.Documents) {
+	if !source.SameContent(current, r.Documents) {
 		return contract.Fail("requirements_changed", "Requirements changed. Review the changes and start a new import.")
 	}
 	return nil

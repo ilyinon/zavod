@@ -58,17 +58,25 @@ func (e *Engine) refreshInputs(ctx context.Context, r contract.Run) (bool, error
 }
 
 func (e *Engine) refreshDocuments(ctx context.Context, r contract.Run, docs []contract.Document) (bool, error) {
-	if len(docs) == 0 || len(docs) != len(r.Documents) {
+	dynamic := r.Profile.Sources != nil && (r.Profile.Sources.Related || r.Profile.Sources.Discover)
+	if len(docs) == 0 || len(r.Documents) == 0 || docs[0].URL != r.Documents[0].URL || (!dynamic && len(docs) != len(r.Documents)) {
 		return false, contract.Fail("requirements_changed", "document selection changed")
 	}
+	priorDocs := map[string]contract.Document{}
+	for _, d := range r.Documents {
+		priorDocs[d.URL] = d
+	}
 	meta := slices.Clone(docs)
+	seen := map[string]bool{}
 	for i, d := range docs {
-		if d.ID != r.Documents[i].ID || d.URL != r.Documents[i].URL || d.Hash != contract.Hash([]byte(d.Body)) || d.Version < r.Documents[i].Version {
+		prev, exists := priorDocs[d.URL]
+		if seen[d.URL] || !exists && !dynamic || exists && (d.ID != prev.ID || d.Version < prev.Version) || d.Hash != contract.Hash([]byte(d.Body)) {
 			return false, contract.Fail("requirements_changed", "document identity, hash or version mismatch")
 		}
+		seen[d.URL] = true
 		meta[i].Body = ""
 	}
-	if contract.Digest(meta) == contract.Digest(r.Documents) {
+	if source.SameContent(meta, r.Documents) {
 		return false, nil
 	}
 	if r.Revisions >= 3 {
@@ -103,8 +111,12 @@ func (e *Engine) refreshDocuments(ctx context.Context, r contract.Run, docs []co
 	}
 	replace := func(kind string, data []byte) error {
 		i, ok := byKind[kind]
-		if !ok {
+		if !ok && (!dynamic || !strings.HasPrefix(kind, "source:")) {
 			return fmt.Errorf("missing frozen input %s", kind)
+		}
+		if !ok {
+			i = len(ids)
+			ids = append(ids, "")
 		}
 		art, err := e.Store.File(r.ID, "", kind, data, nil)
 		if err != nil {
@@ -122,6 +134,16 @@ func (e *Engine) refreshDocuments(ctx context.Context, r contract.Run, docs []co
 			return false, err
 		}
 	}
+	for url := range priorDocs {
+		if !seen[url] {
+			i, ok := byKind["source:"+url]
+			if !ok {
+				return false, fmt.Errorf("missing source snapshot")
+			}
+			ids[i] = ""
+		}
+	}
+
 	if err = replace("task", []byte(body)); err != nil {
 		return false, err
 	}
@@ -131,7 +153,7 @@ func (e *Engine) refreshDocuments(ctx context.Context, r contract.Run, docs []co
 		}
 		cur.Documents = meta
 		cur.Task = body
-		cur.InputArtifacts = ids
+		cur.InputArtifacts = slices.DeleteFunc(ids, func(s string) bool { return s == "" })
 		resetInputs(cur, contract.Digest([]any{r.InputVersion, meta}))
 		return nil
 	})

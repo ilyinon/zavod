@@ -13,6 +13,7 @@ import (
 
 // Signals keeps direct evidence separate from task prose and project hints.
 type Signals struct {
+	MultipleSources, Criteria             bool
 	Recheck, Stalled                      bool
 	Task, Plan, Feedback                  string
 	Topics                                map[string]contract.SkillTopic
@@ -223,6 +224,15 @@ func (r Registry) Select(role string, s Signals) []Selection {
 		include(name, "core", "role")
 	}
 	event := func(name, source string) { include(name, "event", source) }
+	if role == "planner" || role == "review_correctness" {
+		if s.MultipleSources {
+			event("requirements_synthesis", "sources")
+			event("requirements_conflicts", "sources")
+		}
+		if s.Criteria {
+			event("acceptance_mapping", "criteria")
+		}
+	}
 	if s.Recheck && (role == "adjudicator" || role == "author" || role == "review_correctness") {
 		event("fix_verification", "recheck")
 	}

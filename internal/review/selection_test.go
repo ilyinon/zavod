@@ -64,6 +64,7 @@ func TestSkillRouting(t *testing.T) {
 		{"review_minimalism", Signals{}, "review_minimalism architecture"},
 		{"review_consistency", Signals{}, "review_consistency architecture"},
 		{"review_correctness", Signals{}, "review_correctness testing"},
+		{"review_correctness", Signals{MultipleSources: true, Criteria: true}, "review_correctness testing requirements_synthesis requirements_conflicts acceptance_mapping"},
 		{"review_compatibility", Signals{}, "review_compatibility"},
 		{"adjudicator", Signals{}, "adjudicator"},
 		{"adjudicator", Signals{Recheck: true}, "adjudicator fix_verification"},

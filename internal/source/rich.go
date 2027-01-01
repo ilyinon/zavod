@@ -81,6 +81,9 @@ func loadContext(ctx context.Context, s contract.Sources, transport http.RoundTr
 	}
 	c := Client{s.Jira, transport}
 	fields := append([]string{"summary", "description", "updated", "priority", "issuetype", "components"}, s.AcceptanceFields...)
+	if s.Related {
+		fields = append(fields, "issuelinks", "parent", "subtasks")
+	}
 	var x struct {
 		ID, Key string
 		Fields  map[string]any
@@ -126,7 +129,24 @@ func loadContext(ctx context.Context, s contract.Sources, transport http.RoundTr
 	if len(acceptance) > 0 {
 		issue.Acceptance = acceptance
 	}
+	issue.Kind = "issue"
+	issue.Required = true
 	docs := []contract.Document{issue}
+	size := len(issue.Body)
+	if s.Related {
+		linked, err := c.related(ctx, s, x.Key, x.Fields)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range linked {
+			size += len(d.Body)
+			if size > 1<<20 {
+				return nil, fmt.Errorf("source selection exceeds 1 MiB")
+			}
+			docs = append(docs, d)
+			text += "\n" + d.Body
+		}
+	}
 	if s.Confluence == nil {
 		return docs, nil
 	}
@@ -149,12 +169,13 @@ func loadContext(ctx context.Context, s contract.Sources, transport http.RoundTr
 			return nil, err
 		}
 	}
-	size := len(issue.Body)
 	for _, id := range ids {
 		page, err := wiki.Page(ctx, id)
 		if err != nil {
 			return nil, err
 		}
+		page.Kind = "page"
+		page.Required = slices.Contains(s.Pages, id)
 		size += len(page.Body)
 		if size > 1<<20 {
 			return nil, fmt.Errorf("source selection exceeds 1 MiB")
