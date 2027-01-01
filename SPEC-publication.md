@@ -88,3 +88,19 @@ Already_fixed возможен при отсутствии требуемого 
 - AC-13 отклоняет already_fixed без требуемых доказательств.
 
 Основные тесты используют HTTP-фикстуры GitLab и временный remote Git. Реальная публикация проверяется отдельно в явно выбранном пользователем тестовом проекте.
+
+## Matching required jobs
+
+A bare name must match exactly once across all reachable current jobs. To disambiguate, use a logical key in required_jobs and map it to a job name, project ID and ordered trigger names. An empty path selects the root. For example,
+
+```json
+{
+  "required_jobs": ["root-unit", "integration"],
+  "job_scopes": {
+    "root-unit": {"name": "unit", "project_id": 42, "bridge_path": []},
+    "integration": {"project_id": 84, "bridge_path": ["test-services"]}
+  }
+}
+```
+
+The controller checks up to 100 pipelines and 100 pages per list. Missing access or incomplete evidence blocks readiness. CI traces are capped at 32 MiB each. Only redacted excerpts from up to four failed jobs reach diagnosis. A cancellation or infrastructure failure requires attention. A readback after removing Draft checks the complete graph again. Approval remains a separate GitLab decision.

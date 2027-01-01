@@ -139,22 +139,34 @@ type Job struct {
 	StartedAt    string `json:"started_at"`
 	FinishedAt   string `json:"finished_at,omitempty"`
 }
+type JobEvidence struct {
+	ProjectID  int      `json:"project_id"`
+	PipelineID int      `json:"pipeline_id"`
+	BridgePath []string `json:"bridge_path"`
+	JobID      int      `json:"job_id"`
+	Name       string   `json:"name"`
+	Status     string   `json:"status"`
+	Reason     string   `json:"failure_reason,omitempty"`
+	Optional   bool     `json:"allow_failure,omitempty"`
+}
 type Publication struct {
-	MergeStatus       string            `json:"merge_status,omitempty"`
-	StaleReason       string            `json:"stale_reason,omitempty"`
-	OperationID       string            `json:"operation_id"`
-	UserID            int               `json:"user_id"`
-	MRIID             int               `json:"mr_iid"`
-	MRURL             string            `json:"mr_url"`
-	PipelineID        int               `json:"pipeline_id"`
-	PipelineSHA       string            `json:"pipeline_sha"`
-	TargetSHA         string            `json:"target_sha"`
-	Status            string            `json:"status"`
-	Ready             bool              `json:"ready"`
-	ObservedAt        string            `json:"observed_at"`
-	Jobs              map[string]string `json:"jobs"`
-	CandidateSHA      string            `json:"candidate_sha"`
-	ExpectedRemoteSHA string            `json:"expected_remote_sha"`
+	Evidence          map[string]JobEvidence `json:"job_evidence,omitempty"`
+	Outcome           string                 `json:"ci_outcome,omitempty"`
+	MergeStatus       string                 `json:"merge_status,omitempty"`
+	StaleReason       string                 `json:"stale_reason,omitempty"`
+	OperationID       string                 `json:"operation_id"`
+	UserID            int                    `json:"user_id"`
+	MRIID             int                    `json:"mr_iid"`
+	MRURL             string                 `json:"mr_url"`
+	PipelineID        int                    `json:"pipeline_id"`
+	PipelineSHA       string                 `json:"pipeline_sha"`
+	TargetSHA         string                 `json:"target_sha"`
+	Status            string                 `json:"status"`
+	Ready             bool                   `json:"ready"`
+	ObservedAt        string                 `json:"observed_at"`
+	Jobs              map[string]string      `json:"jobs"`
+	CandidateSHA      string                 `json:"candidate_sha"`
+	ExpectedRemoteSHA string                 `json:"expected_remote_sha"`
 }
 type ReviewMode string
 
@@ -190,6 +202,7 @@ type Probe struct {
 type Run struct {
 	Probes                []Probe           `json:"probes,omitempty"`
 	RefreshOnly           bool              `json:"refresh_only,omitempty"`
+	LastCIFailure         string            `json:"last_ci_failure,omitempty"`
 	CIDeadline            int64             `json:"ci_deadline_ms,omitempty"`
 	ID                    string            `json:"id"`
 	Key                   string            `json:"key"`

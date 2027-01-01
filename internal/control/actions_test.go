@@ -55,7 +55,7 @@ func (rt *readbackTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if req.Method != http.MethodGet {
 		return nil, errors.New("unexpected write")
 	}
-	body := `{"iid":11,"project_id":42,"source_branch":"feature","target_branch":"main","state":"opened","sha":"candidate","web_url":"https://gitlab.fixture/mr/11","author":{"id":7},"detailed_merge_status":"mergeable"}`
+	body := `{"iid":11,"source_project_id":42,"target_project_id":42,"project_id":42,"source_branch":"feature","target_branch":"main","state":"opened","sha":"candidate","web_url":"https://gitlab.fixture/mr/11","author":{"id":7},"detailed_merge_status":"mergeable"}`
 	switch {
 	case strings.Contains(req.URL.Path, "/branches/main"):
 		body = `{"commit":{"id":"target"}}`
@@ -65,6 +65,8 @@ func (rt *readbackTransport) RoundTrip(req *http.Request) (*http.Response, error
 		body = `[{"id":25,"sha":"candidate","ref":"feature","status":"success"}]`
 	case strings.HasSuffix(req.URL.Path, "/pipelines/25"):
 		body = `{"id":25,"sha":"candidate","ref":"feature","status":"success"}`
+	case strings.HasSuffix(req.URL.Path, "/bridges"):
+		body = "[]"
 	case strings.HasSuffix(req.URL.Path, "/jobs"):
 		body = `[{"name":"unit","id":1,"status":"success","pipeline":{"id":25}}]`
 	}
@@ -101,7 +103,7 @@ func TestRemoteRefreshKeepsEvidenceAndBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rt.calls != 6 || after.Publication.PipelineID != 25 || after.Status != "delivered" || after.Publication.Ready || after.Publication.StaleReason == "" || after.RefreshOnly || len(after.Gates) != 3 || after.Budgets["code_rounds"].Consumed != 2 {
+	if rt.calls != 7 || after.Publication.PipelineID != 25 || after.Status != "delivered" || after.Publication.Ready || after.Publication.StaleReason == "" || after.RefreshOnly || len(after.Gates) != 3 || after.Budgets["code_rounds"].Consumed != 2 {
 		t.Fatalf("unexpected readback: %+v calls=%d", after, rt.calls)
 	}
 	a = contract.Action{OperationID: contract.ID(), ExpectedRevision: after.Revision, Action: "re_review"}

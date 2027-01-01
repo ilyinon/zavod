@@ -13,7 +13,12 @@ import (
 func TestAtomicFailurePreservesOriginal(t *testing.T) {
 	if os.Getenv("REVIEWLOOP_ATOMIC_FAILURE") == "1" {
 		signal.Ignore(syscall.SIGXFSZ)
-		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 1024, Max: 1024}); err != nil {
+		var old syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &old); err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Setrlimit(syscall.RLIMIT_FSIZE, &old)
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 1024, Max: old.Max}); err != nil {
 			t.Fatal(err)
 		}
 		root, err := os.OpenRoot(os.Getenv("REVIEWLOOP_ATOMIC_DIR"))

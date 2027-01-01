@@ -1,16 +1,18 @@
 package workspace
 
 import (
-	"archive/tar"
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -255,26 +257,28 @@ func ValidateMessage(r contract.Run, message string) error {
 }
 func Snapshot(ctx context.Context, runDir string, r contract.Run, id string) (string, error) {
 	dir := filepath.Join(runDir, "snapshots", id)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if !filepath.IsLocal(id) || filepath.Base(id) != id || id == "." {
+		return "", fmt.Errorf("invalid snapshot id")
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
 		return "", err
 	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return "", err
+	}
+	complete := false
+	defer func() {
+		if !complete {
+			os.RemoveAll(dir)
+		}
+	}()
 	work := filepath.Join(runDir, "work")
 	sha := r.CandidateSHA
 	if sha == "" {
 		sha = r.BaseSHA
 	}
 	for _, item := range []struct{ name, sha string }{{"head", sha}, {"base", r.BaseSHA}} {
-		if err := ValidateTree(ctx, work, item.sha); err != nil {
-			return "", err
-		}
-		archive := filepath.Join(dir, item.name+".tar")
-		if _, err := Git(ctx, work, "archive", "--format=tar", "--output="+archive, item.sha); err != nil {
-			return "", err
-		}
-		if err := extract(archive, filepath.Join(dir, item.name)); err != nil {
-			return "", err
-		}
-		if err := os.Remove(archive); err != nil {
+		if err := exportTree(ctx, work, item.sha, filepath.Join(dir, item.name)); err != nil {
 			return "", err
 		}
 	}
@@ -287,66 +291,124 @@ func Snapshot(ctx context.Context, runDir string, r contract.Run, id string) (st
 			return "", err
 		}
 	}
+	complete = true
 	return dir, nil
 }
-func extract(archive, dest string) error {
-	if err := os.MkdirAll(dest, 0700); err != nil {
-		return err
-	}
-	file, err := os.Open(archive)
+
+// Read raw objects. Archive attributes and checkout filters must not change evidence.
+func exportTree(ctx context.Context, work, sha, dest string) error {
+	listing, err := Git(ctx, work, "--no-replace-objects", "ls-tree", "-rz", sha)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	type entry struct{ mode, oid, name string }
+	var files []entry
+	var input strings.Builder
+	for _, raw := range strings.Split(listing, "\x00") {
+		if raw == "" {
+			continue
+		}
+		meta, name, ok := strings.Cut(raw, "\t")
+		f := strings.Fields(meta)
+		if !ok || len(f) != 3 || f[1] != "blob" || !filepath.IsLocal(name) || path.Clean(name) != name || (f[0] != "100644" && f[0] != "100755" && f[0] != "120000") {
+			return fmt.Errorf("invalid tree entry %q", raw)
+		}
+		files = append(files, entry{f[0], f[2], name})
+		input.WriteString(f[2] + "\n")
+	}
+	if err = os.Mkdir(dest, 0700); err != nil {
+		return err
+	}
 	root, err := os.OpenRoot(dest)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	reader := tar.NewReader(file)
-	for {
-		header, err := reader.Next()
-		if err == io.EOF {
-			return nil
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "--no-replace-objects", "cat-file", "--batch")
+	cmd.Dir = work
+	cmd.Env = process.Env(map[string]string{"GIT_TERMINAL_PROMPT": "0"})
+	cmd.Stdin = strings.NewReader(input.String())
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			cancel()
+			pipe.Close()
+			cmd.Wait()
 		}
+	}()
+	reader := bufio.NewReader(pipe)
+	var total int64
+	for _, file := range files {
+		header, err := reader.ReadString('\n')
 		if err != nil {
 			return err
 		}
-		name := path.Clean(header.Name)
-		if name == "." {
-			continue
+		fields := strings.Fields(header)
+		if len(fields) != 3 || fields[0] != file.oid || fields[1] != "blob" {
+			return fmt.Errorf("invalid blob for %q", file.name)
 		}
-		switch header.Typeflag {
-		case tar.TypeXGlobalHeader:
-			continue
-		case tar.TypeDir:
-			if err = root.MkdirAll(name, 0700); err != nil {
+		n, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || n < 0 || n > (2<<30)-total {
+			return fmt.Errorf("invalid size or tree exceeds 2 GiB at %q", file.name)
+		}
+		total += n
+		if err = root.MkdirAll(path.Dir(file.name), 0700); err != nil {
+			return err
+		}
+		if file.mode == "120000" {
+			if n > 4096 {
+				return fmt.Errorf("invalid symlink length")
+			}
+			data := make([]byte, n)
+			if _, err = io.ReadFull(reader, data); err != nil {
 				return err
 			}
-		case tar.TypeReg:
-			if err = root.MkdirAll(path.Dir(name), 0700); err != nil {
+			link := string(data)
+			if path.IsAbs(link) || !filepath.IsLocal(path.Join(path.Dir(file.name), link)) {
+				return fmt.Errorf("unsafe symlink %q", file.name)
+			}
+			if err = root.Symlink(link, file.name); err != nil {
 				return err
 			}
-			out, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(header.Mode)&0777)
+		} else {
+			mode := os.FileMode(0644)
+			if file.mode == "100755" {
+				mode = 0755
+			}
+			out, err := root.OpenFile(file.name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 			if err != nil {
 				return err
 			}
-			_, copyErr := io.Copy(out, reader)
+			_, err = io.CopyN(out, reader, n)
+			if err == nil {
+				err = out.Chmod(mode)
+			}
 			closeErr := out.Close()
-			if copyErr != nil {
-				return copyErr
+			if err != nil {
+				return err
 			}
 			if closeErr != nil {
 				return closeErr
 			}
-		case tar.TypeSymlink:
-			if err = root.Symlink(header.Linkname, name); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("неподдерживаемый тип archive: %s", name)
+		}
+		if b, err := reader.ReadByte(); err != nil || b != '\n' {
+			return fmt.Errorf("truncated blob %q", file.name)
 		}
 	}
+	if _, err = reader.ReadByte(); err != io.EOF {
+		return fmt.Errorf("unexpected git batch output: %v", err)
+	}
+	waited = true
+	return cmd.Wait()
 }
 func Environment(p contract.Profile) ([]string, []string, error) {
 	extra := map[string]string{}

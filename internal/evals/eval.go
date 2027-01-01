@@ -76,7 +76,7 @@ func Run(ctx context.Context, p contract.Profile, filter string, repeat int) (Sc
 	p.Checks.Before = nil
 	p.Checks.After = nil
 	p.Checks.Setup = nil
-	p.Checks.Required = []contract.Command{{ID: "compile", Argv: []string{"go", "test", "-run", "^$", "."}}}
+	p.Checks.Required = []contract.Command{{ID: "compile", Argv: []string{"go", "build", "."}}}
 	p.CommitPolicy.RequireKey = false
 	p.CommitPolicy.SubjectPattern = ""
 	p.CommitPolicy.ForbiddenPatterns = nil

@@ -101,3 +101,13 @@ Cancelled Run сохраняет файлы и может быть продол�
 - Прерывание и поздний ответ старой попытки сохраняют текущую версию состояния.
 
 Переходы тестируются таблично, интеграционные сценарии проходят через control и реальные временные артефакты. Приёмка публикации определена в [SPEC-publication.md](SPEC-publication.md).
+
+## Required Go tests
+
+A direct required Go test command automatically uses JSON events and disables caching by default. The optional kind go_test_json makes this explicit. Use required_tests to pin exact package and test names, including subtests. For example,
+
+```json
+{"id":"unit","kind":"go_test_json","argv":["go","test","./..."],"required_tests":[{"package":"example.org/service/api","test":"TestUpdate/retry"}]}
+```
+
+Skipped individual tests, missing named tests, no passes, cached results and incomplete output block verification. Packages without tests may coexist with passing tests. Shell wrappers retain text checks and cannot declare required_tests. Use go build for a compile-only check. Review snapshots read raw Git objects and reject trees larger than 2 GiB per side.

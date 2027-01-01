@@ -50,7 +50,7 @@ func fixtureClient(t *testing.T, failed bool) (*Client, contract.Run, *store.Sto
 				put = true
 				draft = false
 			}
-			value = map[string]any{"iid": 11, "project_id": 42, "source_branch": r.Branch, "target_branch": "main", "state": "opened", "sha": candidate, "web_url": "https://gitlab.audit/project/-/merge_requests/11", "author": map[string]int{"id": 7}, "draft": draft, "title": "Draft: audit", "detailed_merge_status": map[bool]string{true: "draft_status", false: "mergeable"}[draft]}
+			value = map[string]any{"iid": 11, "source_project_id": 42, "target_project_id": 42, "project_id": 42, "source_branch": r.Branch, "target_branch": "main", "state": "opened", "sha": candidate, "web_url": "https://gitlab.audit/project/-/merge_requests/11", "author": map[string]int{"id": 7}, "draft": draft, "title": "Draft: audit", "detailed_merge_status": map[bool]string{true: "draft_status", false: "mergeable"}[draft]}
 		case strings.Contains(path, "/repository/branches/"):
 			sha := candidate
 			if strings.HasSuffix(path, "/main") {
