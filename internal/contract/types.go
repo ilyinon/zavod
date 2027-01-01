@@ -252,6 +252,7 @@ type Sync struct {
 	Candidate string `json:"candidate"`
 }
 type Run struct {
+	JiraRoute             string                `json:"jira_route,omitempty"`
 	Scheduled             bool                  `json:"scheduled,omitempty"`
 	Sync                  *Sync                 `json:"target_sync,omitempty"`
 	Revisions             int                   `json:"input_revisions,omitempty"`

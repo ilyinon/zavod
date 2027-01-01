@@ -18,6 +18,7 @@ import (
 	"reviewloop/internal/process"
 	"reviewloop/internal/review"
 	runengine "reviewloop/internal/run"
+	"reviewloop/internal/source"
 	"reviewloop/internal/store"
 	"reviewloop/internal/workspace"
 )
@@ -36,6 +37,7 @@ type Service struct {
 	cancel  context.CancelFunc
 	MaxRuns int
 	Intake  *Intake
+	Writers []source.WriteRoute
 }
 
 func New(ctx context.Context, s *store.Store) *Service {
@@ -90,6 +92,19 @@ func (s *Service) Prepare(ctx context.Context, input contract.CreateRun) (contra
 			}
 		}
 		r.Documents = slices.Clone(input.Documents)
+	}
+	if r.Profile.Sources != nil && r.Profile.Sources.Writeback {
+		for _, w := range s.Writers {
+			if w.Matches(r) {
+				if r.JiraRoute != "" {
+					return r, nil, contract.Fail("invalid_input", "ambiguous Jira write route")
+				}
+				r.JiraRoute = contract.Digest(w)
+			}
+		}
+		if r.JiraRoute == "" {
+			return r, nil, contract.Fail("invalid_input", "writeback requires a matching --jira-writes route and separate credentials")
+		}
 	}
 	r.Branch = input.Branch
 	if r.Branch == "" {
@@ -531,6 +546,9 @@ func (s *Service) CreateBatch(ctx context.Context, input contract.BatchRequest) 
 func (s *Service) Loop() {
 	var background sync.WaitGroup
 	background.Go(s.watchFeedback)
+	if len(s.Writers) > 0 {
+		background.Go(s.jiraWorker)
+	}
 	if s.Intake != nil {
 		background.Go(s.pollIntake)
 	}

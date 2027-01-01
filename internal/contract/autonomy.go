@@ -15,6 +15,7 @@ type Endpoint struct {
 	EmailEnv string `json:"email_env,omitempty"`
 }
 type Sources struct {
+	Writeback        bool              `json:"writeback,omitempty"`
 	Related          bool              `json:"related,omitempty"`
 	MaxRelated       int               `json:"max_related,omitempty"`
 	BlockedBy        []string          `json:"blocked_by,omitempty"`

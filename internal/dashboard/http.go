@@ -84,6 +84,10 @@ func (s *Server) Handler() http.Handler {
 		facts, err := s.Service.Store.Recall(r.Context(), run, run.Task)
 		respond(w, facts, err)
 	})
+	mux.HandleFunc("GET /api/v1/runs/{id}/jira-outbox", func(w http.ResponseWriter, r *http.Request) {
+		status, err := s.Service.Store.JiraStatus(r.Context(), r.PathValue("id"))
+		respond(w, status, err)
+	})
 	mux.HandleFunc("GET /api/v1/runs/{id}/metrics", func(w http.ResponseWriter, r *http.Request) {
 		metrics, err := s.Service.Store.Metrics(r.Context(), r.PathValue("id"))
 		respond(w, metrics, err)

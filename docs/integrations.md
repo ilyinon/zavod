@@ -65,3 +65,32 @@ Paths to profiles are relative to the scheduler file. Use a trusted checkout and
 SQLite records Jira URL, immutable issue ID and generation in the run creation transaction. Admission caps apply to scheduled work across projects, including queued CI waits and a UTC daily run count. The controller's global concurrency cap and repository reservations still apply. Use profile cost limits separately.
 
 Create an empty intake.pause file in the controller data directory to stop admission and scheduled dispatch. Remove it to resume. In-flight work continues. Without --scheduler, scheduled queue entries remain parked. Interrupted workers retain their existing manual resume behavior. To repeat a finished task, add `"requeue":{"DEPLOY-123":1}` to its route and restart. Increase the number for each deliberate repeat. Removing the override cannot replay a claim.
+
+## Jira writes
+
+Three independent switches are required. Load trusted routes with `serve --jira-writes /work/routes.json`, set `sources.writeback` to true in the run profile and enable GitLab publication with `--publish`, `run publish` or scheduler `auto_publish`. Local-only runs do not queue writes. The In Progress transition is emitted when entering implementation with publication enabled. Publishing a completed local run later does not replay an earlier state.
+
+Use a separate Jira service account with access only to the intended projects, transitions, external links and comments. The route's Jira URL and edition must match the reader and its token variable must differ. For Cloud set email_env as well. Store the file outside the target repository. Use status IDs from your own Jira workflow.
+
+```json
+[
+  {
+    "project":"DEPLOY",
+    "jira":{"url":"https://jira.example.org","edition":"dc","token_env":"JIRA_WRITE_TOKEN"},
+    "gitlab_url":"https://gitlab.example.org",
+    "gitlab_project_id":42,
+    "in_progress":{"from":["1"],"to":"3"},
+    "review":{"from":["3"],"to":"10010"},
+    "link_mr":true,
+    "clarification_comment":false
+  }
+]
+```
+
+All effects are optional. To opt into closure after a verified external merge add `"done":{"from":["10010"],"to":"10011"}`. A closed, unmerged MR does not qualify. If several transitions reach the same status, set transition_id. Configure fields only for known required inputs, for example `"fields":{"resolution":{"id":"1"}}`. Test each workflow on a disposable issue first.
+
+The controller verifies the issue ID before writing and stores intentions alongside the run in SQLite. A single background worker publishes a stable remote link for the Draft MR, requests Review after verified delivery, and checks the matching GitLab MR before Done. Clarification messages contain a run identifier and a generic notice only. They are filtered on reimport. The worker does not merge, approve or deploy.
+
+Inspect delivery with `./bin/reviewloop run jira-outbox RUN_ID`. Confirmed operations were read back. Pending operations wait for a dependency, a poll or a bounded retry. Skipped operations were disabled or superseded. Attention requires checking the remote state and completing the action manually. After an ambiguous POST, comments and transitions are only read back, never blindly posted again. A crash after persisting intent but before sending may need manual recovery. Links use a stable globalId. GitLab delivery and Jira delivery are tracked separately.
+
+Stop the writer by restarting without --jira-writes. Remove writeback from new profiles too. Existing pending operations require the original route configuration to resume. Removing an option does not undo remote changes. Before upgrading, stop the controller and back up its data directory. Roll back with the prior binary and matching backup, then reconcile any remote actions.

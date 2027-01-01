@@ -43,14 +43,17 @@ type jiraComment struct {
 
 func (c Client) comments(ctx context.Context, key string, limit int) (string, error) {
 	var b strings.Builder
-	start := 0
+	start, included := 0, 0
 	seen := map[string]bool{}
-	for start < limit {
+	for included < limit {
+		if start > limit+200 {
+			return "", fmt.Errorf("excessive clarification comments")
+		}
 		var page struct {
 			StartAt, Total int
 			Comments       []jiraComment
 		}
-		path := fmt.Sprintf("%s/issue/%s/comment?startAt=%d&maxResults=%d&orderBy=-created", c.API(), key, start, limit-start)
+		path := fmt.Sprintf("%s/issue/%s/comment?startAt=%d&maxResults=%d&orderBy=-created", c.API(), key, start, limit-included)
 		if err := c.get(ctx, path, &page); err != nil {
 			return "", err
 		}
@@ -62,9 +65,14 @@ func (c Client) comments(ctx context.Context, key string, limit int) (string, er
 				return "", fmt.Errorf("duplicate or missing comment ID")
 			}
 			seen[n.ID] = true
+			if strings.Contains(render(n.Body), clarificationPrefix) {
+				start++
+				continue
+			}
 			fmt.Fprintf(&b, "\n\nJira comment %s by %s (%s)\n%s", n.ID, n.Author.DisplayName, n.Updated, render(n.Body))
 			start++
-			if start == limit {
+			included++
+			if included == limit {
 				break
 			}
 		}

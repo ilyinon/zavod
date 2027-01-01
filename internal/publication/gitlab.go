@@ -266,6 +266,20 @@ func (c *Client) readMR(ctx context.Context, r contract.Run, p *contract.Publica
 	}
 	return mr, nil
 }
+
+// Delivery can be followed by an external merge. Never infer that from a
+// vanished source branch or from the local delivery gate alone.
+func (c *Client) CheckMerge(ctx context.Context, r contract.Run) (string, error) {
+	p, g := r.Publication, r.Profile.GitLab
+	var mr MR
+	if err := c.request(ctx, g, "GET", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), nil, &mr); err != nil {
+		return "", err
+	}
+	if mr.ProjectID != g.ProjectID || mr.SourceProjectID != g.ProjectID || mr.TargetProjectID != g.ProjectID || mr.IID != p.MRIID || mr.Author.ID != p.UserID || mr.Source != r.Branch || mr.Target != g.TargetBranch || mr.SHA != r.CandidateSHA || mr.URL != p.MRURL {
+		return "", contract.Fail("evidence_stale", "MR identity changed")
+	}
+	return mr.State, nil
+}
 func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool, error) {
 	return c.observe(ctx, r, ready, true)
 }
