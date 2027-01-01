@@ -251,6 +251,9 @@ func (s *Store) Apply(ctx context.Context, id string, action contract.Action, fn
 	}
 	result := contract.Receipt{OperationID: action.OperationID, Accepted: true, RunID: id, Revision: r.Revision, Run: &r}
 	// Preserve the digest for retries, but keep the note out of events and receipts.
+	if action.Action == "accept" {
+		action.Params.Reason = ""
+	}
 	if action.Action == "remember" {
 		action.Params.Text = ""
 	}

@@ -34,7 +34,7 @@ func reviewPrompt(role, target string, plan bool) string {
 	return fmt.Sprintf("%s Target version %s.\nCategories %v.\n%s", stage, target, review.Categories[role], reviewEvidence)
 }
 func reviewTarget(r contract.Run, plan bool) string {
-	parts := []string{r.InputVersion, r.PlanVersion, r.BaseSHA, r.CandidateSHA, contract.Digest(r.Profile.Models), "review-v4", judgePrompt}
+	parts := []string{r.InputVersion, r.PlanVersion, r.BaseSHA, r.CandidateSHA, contract.Digest(r.Profile.Models), "review-v5", r.Profile.Route, r.Route, judgePrompt}
 	if !plan {
 		parts = append(parts, r.Gates["checks"].Target)
 	}

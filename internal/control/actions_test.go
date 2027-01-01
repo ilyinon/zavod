@@ -57,6 +57,8 @@ func (rt *readbackTransport) RoundTrip(req *http.Request) (*http.Response, error
 	}
 	body := `{"iid":11,"source_project_id":42,"target_project_id":42,"project_id":42,"source_branch":"feature","target_branch":"main","state":"opened","sha":"candidate","web_url":"https://gitlab.fixture/mr/11","author":{"id":7},"detailed_merge_status":"mergeable"}`
 	switch {
+	case strings.HasSuffix(req.URL.Path, "/discussions"):
+		body = `[{"id":"a","notes":[{"id":1,"author":{"id":12},"body":"/zavod fix candidate handle nil input"}]}]`
 	case strings.Contains(req.URL.Path, "/branches/main"):
 		body = `{"commit":{"id":"target"}}`
 	case strings.Contains(req.URL.Path, "/branches/feature"):
@@ -115,5 +117,40 @@ func TestRemoteRefreshKeepsEvidenceAndBudgets(t *testing.T) {
 	accepted, err := s.Action(ctx, r.ID, a)
 	if err != nil || accepted.Run.Phase != "checks" || accepted.Run.Status != "queued" || len(accepted.Run.Gates) > 0 {
 		t.Fatalf("expected explicit checks: %+v %v", accepted, err)
+	}
+}
+
+func TestFeedbackReopensOnce(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := New(ctx, db)
+	defer s.Shutdown()
+	rt := &readbackTransport{}
+	s.Engine.Publication.HTTP.Transport = rt
+	t.Setenv("TEST_READBACK", "fixture")
+	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", CandidateSHA: "candidate", Branch: "feature", Publish: true,
+		Publication: &contract.Publication{CandidateSHA: "candidate", Ready: true, MRIID: 11, UserID: 7, TargetSHA: "target"},
+		Gates:       map[string]contract.Gate{"checks": {}, "code": {}, "publication": {}, "plan": {}}}
+	r.Profile.GitLab = &contract.GitLab{BaseURL: "https://gitlab.fixture", ProjectID: 42, TargetBranch: "main", AuthEnv: "TEST_READBACK", ReviewerIDs: []int{12}}
+	res, err := db.Create(ctx, r, contract.ID(), "original", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := contract.Action{OperationID: contract.ID(), ExpectedRevision: res.Revision, Action: "feedback"}
+	for range 2 {
+		if _, err = s.Action(ctx, r.ID, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, err := db.Get(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.calls != 3 || after.Status != "queued" || after.Phase != "implement" || len(after.Notes) != 1 || !strings.Contains(after.Feedback, "nil input") || after.Publication.Ready || len(after.Gates) != 1 || after.Publication.MRIID != 11 {
+		t.Fatalf("invalid feedback transition: %+v", after)
 	}
 }

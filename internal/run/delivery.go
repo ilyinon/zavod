@@ -57,66 +57,73 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 	timeout := contract.Fail("ci_timeout", "Истёк период ожидания CI. Resume продолжит наблюдение")
 	verify := r.Phase == "verify_delivery"
 	if verify {
+		if err := checkSources(poll, r); err != nil {
+			if ctx.Err() == nil && poll.Err() != nil {
+				return timeout
+			}
+			return err
+		}
 		if err := e.localGates(ctx, r); err != nil {
 			return err
 		}
 	}
-	backoff := time.Second
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if poll.Err() != nil {
-			return timeout
-		}
-		ready, err := e.Publication.Observe(poll, r, verify)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if poll.Err() != nil {
-			return timeout
-		}
-		delay := 5 * time.Second
-		if err != nil {
-			var failure *contract.Error
-			if errors.As(err, &failure) && failure.Code == "ci_failed" {
-				return e.update(ctx, r, func(cur *contract.Run) error {
-					signature := contract.Digest([]string{r.CandidateSHA, failure.Message})
-					if cur.LastCIFailure == signature {
-						return contract.Fail("ci_repeated", "Same CI failure on unchanged SHA")
-					}
-					cur.LastCIFailure = signature
-					cur.CIDeadline = 0
-					cur.CheckFailure = "CI " + failure.Message
-					cur.Feedback = cur.CheckFailure
-					cur.Phase = "checks"
-					return nil
-				})
-			}
-			if failure == nil || failure.Code != "ci_transient" {
-				return err
-			}
-			delay = backoff/2 + rand.N(backoff/2)
-			backoff = min(30*time.Second, backoff*2)
-		} else {
-			backoff = time.Second
-		}
-		if ready {
-			if verify {
-				return e.finishDelivery(ctx, r, "delivered")
-			}
-			return e.phase(ctx, r, "verify_delivery")
-		}
-		select {
-		case <-poll.Done():
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return timeout
-		case <-time.After(delay):
-		}
-		if verify && err == nil {
-			return e.phase(ctx, r, "await_ci")
-		}
+	backoff := time.Duration(max(1, r.Backoff)) * time.Second
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
+	if poll.Err() != nil {
+		return timeout
+	}
+	ready, err := e.Publication.Observe(poll, r, verify)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if poll.Err() != nil {
+		return timeout
+	}
+	delay := 5 * time.Second
+	if err != nil {
+		var failure *contract.Error
+		if errors.As(err, &failure) && failure.Code == "ci_failed" {
+			return e.update(ctx, r, func(cur *contract.Run) error {
+				signature := contract.Digest([]string{r.CandidateSHA, failure.Message})
+				if cur.LastCIFailure == signature {
+					return contract.Fail("ci_repeated", "Same CI failure on unchanged SHA")
+				}
+				if max := cur.Profile.Limits.CIRepairs; max > 0 && cur.CIRepairs >= max {
+					return contract.Fail("ci_repair_limit", "CI repair budget reached")
+				}
+				cur.CIRepairs++
+				cur.Backoff = 0
+				cur.LastCIFailure = signature
+				cur.CIDeadline = 0
+				cur.CheckFailure = "CI " + failure.Message
+				cur.Feedback = cur.CheckFailure
+				cur.Phase = "checks"
+				return nil
+			})
+		}
+		if failure == nil || failure.Code != "ci_transient" {
+			return err
+		}
+		delay = backoff/2 + rand.N(backoff/2)
+		backoff = min(30*time.Second, backoff*2)
+	} else {
+		backoff = time.Second
+	}
+	if ready {
+		if verify {
+			return e.finishDelivery(ctx, r, "delivered")
+		}
+		return e.phase(ctx, r, "verify_delivery")
+	}
+	return e.update(ctx, r, func(cur *contract.Run) error {
+		cur.NextPoll = min(r.CIDeadline, time.Now().Add(delay).UnixMilli())
+		cur.Backoff = int(backoff / time.Second)
+		cur.Status = "queued"
+		if verify && err == nil {
+			cur.Phase = "await_ci"
+		}
+		return nil
+	})
 }

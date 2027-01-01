@@ -15,6 +15,7 @@ import (
 
 type Trial struct {
 	Case
+	Route        string              `json:"effective_route"`
 	Predicted    bool                `json:"blocked"`
 	Milliseconds int64               `json:"elapsed_ms"`
 	Metrics      store.RunMetrics    `json:"metrics"`
@@ -71,6 +72,8 @@ func Run(ctx context.Context, p contract.Profile, filter string, repeat int) (Sc
 	p.ContextFiles = nil
 	p.DisableMemory = true
 	p.GitLab = nil
+	p.Criteria = nil
+	p.Sources = nil
 	p.Execution.Env = map[string]string{"GOPROXY": "off", "GOWORK": "off", "GOTOOLCHAIN": "local"}
 	p.Execution.SecretEnv = nil
 	p.Checks.Before = nil
@@ -157,6 +160,7 @@ func runCase(ctx context.Context, p contract.Profile, c Case) (Trial, error) {
 	if err != nil {
 		return t, err
 	}
+	t.Route = final.Route
 	t.Findings = final.Findings
 	t.Decisions = final.Decisions
 	t.Predicted = final.Phase != "publish"

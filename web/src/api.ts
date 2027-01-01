@@ -64,10 +64,14 @@ export type Run = {
   decisions: Decision[];
   profile: Profile;
   review_mode?: ReviewMode;
+  effective_route?: string;
+  next_poll_at_ms?: number;
   publication: {
     mr_iid: number;
     stale_reason?: string;
     merge_status?: string;
+    ci_outcome?: string;
+    job_evidence?: Record<string, { project_id: number; pipeline_id: number; job_id: number }>;
     mr_url: string;
     pipeline_id: number;
     status: string;
@@ -76,7 +80,10 @@ export type Run = {
     ready: boolean;
   } | null;
 };
-export type Profile = Record<string, unknown>;
+export type Profile = Record<string, unknown> & {
+  execution?: { mode?: string };
+  criteria?: { id: string; expected: string; manual?: boolean }[];
+};
 export type Batch = {
   id: string;
   title: string;

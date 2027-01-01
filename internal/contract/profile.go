@@ -54,6 +54,11 @@ type SkillTopic struct {
 }
 
 type Profile struct {
+	Sources         *Sources              `json:"sources,omitempty"`
+	Criteria        []Criterion           `json:"criteria,omitempty"`
+	Route           string                `json:"review_route,omitempty"`
+	LowRisk         bool                  `json:"low_risk,omitempty"`
+	MatchMemory     bool                  `json:"matched_memory_only,omitempty"`
 	SkillTopics     map[string]SkillTopic `json:"skill_topics,omitempty"`
 	SkillsDir       string                `json:"skills_dir,omitempty"`
 	RegressionImage string                `json:"regression_image,omitempty"`
@@ -62,6 +67,7 @@ type Profile struct {
 	Connections     map[string]Connection `json:"connections"`
 	Models          map[string]Model      `json:"models"`
 	Execution       struct {
+		Image     string            `json:"image,omitempty"`
 		Mode      string            `json:"mode"`
 		Env       map[string]string `json:"env"`
 		SecretEnv map[string]string `json:"secret_env"`
@@ -73,12 +79,15 @@ type Profile struct {
 		After    []Command `json:"after"`
 	} `json:"checks"`
 	Limits struct {
-		PlanRounds  int `json:"plan_rounds"`
-		CodeRounds  int `json:"code_rounds"`
-		CheckCycles int `json:"check_cycles"`
-		Attempts    int `json:"provider_attempts_per_job"`
-		Turns       int `json:"api_turns_per_attempt"`
-		Tools       int `json:"tool_calls_per_attempt"`
+		WallSeconds int     `json:"wall_seconds,omitempty"`
+		CostUSD     float64 `json:"estimated_usd,omitempty"`
+		CIRepairs   int     `json:"ci_repairs,omitempty"`
+		PlanRounds  int     `json:"plan_rounds"`
+		CodeRounds  int     `json:"code_rounds"`
+		CheckCycles int     `json:"check_cycles"`
+		Attempts    int     `json:"provider_attempts_per_job"`
+		Turns       int     `json:"api_turns_per_attempt"`
+		Tools       int     `json:"tool_calls_per_attempt"`
 	} `json:"limits"`
 	Timeouts struct {
 		Model int `json:"model_seconds"`
@@ -101,6 +110,7 @@ type JobScope struct {
 	Name       string   `json:"name,omitempty"`
 }
 type GitLab struct {
+	ReviewerIDs  []int               `json:"reviewer_ids,omitempty"`
 	JobScopes    map[string]JobScope `json:"job_scopes,omitempty"`
 	BaseURL      string              `json:"base_url"`
 	ProjectID    int                 `json:"project_id"`
@@ -130,8 +140,11 @@ func URL(value string) error {
 	return nil
 }
 func (p Profile) Validate(publish bool) error {
-	if p.SchemaVersion != 1 || p.Execution.Mode != "host" {
-		return fmt.Errorf("требуются schema_version=1 и execution.mode=host")
+	if err := p.validateAutonomy(); err != nil {
+		return err
+	}
+	if p.SchemaVersion != 1 || p.Execution.Mode != "host" && p.Execution.Mode != "docker" {
+		return fmt.Errorf("требуются schema_version=1 и execution.mode=host или docker")
 	}
 	if p.RegressionImage != "" && !regexp.MustCompile(`^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$`).MatchString(p.RegressionImage) {
 		return fmt.Errorf("regression_image требует Docker image@sha256:<digest>")

@@ -27,6 +27,7 @@ import (
 	"reviewloop/internal/evals"
 	"reviewloop/internal/process"
 	"reviewloop/internal/provider"
+	"reviewloop/internal/source"
 	"reviewloop/internal/store"
 )
 
@@ -93,6 +94,7 @@ func root() *cobra.Command {
 	})
 	root.AddCommand(serve)
 	evaluation := &cobra.Command{Use: "eval", Args: cobra.NoArgs, Short: "Проверить ревью на фиксированных изменениях Go"}
+	compare := evaluation.Flags().String("compare-profile", "", "Run a second profile on the same cases")
 	evalProfile := evaluation.Flags().String("profile", "", "Профиль для запуска моделей")
 	filter := evaluation.Flags().String("case", "", "Один случай из --list")
 	repeat := evaluation.Flags().Int("repeat", 1, "Повторов")
@@ -124,6 +126,17 @@ func root() *cobra.Command {
 			}
 			return err
 		}
+		if *compare != "" {
+			other, err := readProfile(*compare)
+			if err != nil {
+				return err
+			}
+			second, err := evals.Run(cmd.Context(), other, *filter, *repeat)
+			if err != nil {
+				return err
+			}
+			return c.print(map[string]evals.Score{"baseline": score, "comparison": second})
+		}
 		return c.print(score)
 	})
 	root.AddCommand(evaluation)
@@ -133,6 +146,7 @@ func root() *cobra.Command {
 	repo := start.Flags().String("repo", "", "Путь к репозиторию")
 	base := start.Flags().String("base", "HEAD", "Git base ref")
 	key := start.Flags().String("key", "", "Ключ задачи")
+	jira := start.Flags().Bool("jira", false, "Import --key and configured Confluence pages")
 	task := start.Flags().String("task", "", "Markdown задачи")
 	profile := start.Flags().String("profile", defaultProfilePath(), "JSON профиля")
 	branch := start.Flags().String("branch", "", "Source branch")
@@ -143,11 +157,29 @@ func root() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		absolute, err := filepath.Abs(*repo)
+		if err != nil {
+			return err
+		}
+		if *jira {
+			if p.Sources == nil || *task != "" {
+				return fmt.Errorf("--jira requires profile sources and excludes --task")
+			}
+			docs, err := source.Load(cmd.Context(), *p.Sources, *key)
+			if err != nil {
+				return err
+			}
+			input := contract.CreateRun{Key: *key, Repo: absolute, Base: *base, Task: docs[0].Body, TaskSource: docs[0].URL, Documents: docs, Profile: p, Branch: *branch, Publish: *publish, ReviewMode: contract.ReviewMode(*reviewMode)}
+			input.OperationID = source.Operation(input)
+			if c.requestID != "" {
+				input.OperationID = c.requestID
+			}
+			return c.call(cmd.Context(), "POST", "/runs", input)
+		}
 		text, err := os.ReadFile(*task)
 		if err != nil {
 			return err
 		}
-		absolute, _ := filepath.Abs(*repo)
 		source, _ := filepath.Abs(*task)
 		input := contract.CreateRun{OperationID: c.operationID(), Key: *key, Repo: absolute, Base: *base, Task: string(text), TaskSource: source, Profile: p, Branch: *branch, Publish: *publish, ReviewMode: contract.ReviewMode(*reviewMode)}
 		return c.call(cmd.Context(), "POST", "/runs", input)
@@ -178,7 +210,7 @@ func root() *cobra.Command {
 		})
 		runs.AddCommand(command)
 	}
-	for _, name := range []string{"resume", "cancel", "answer", "approve-plan", "check-changes", "set-review-mode", "extend", "publish", "refresh", "revalidate", "re-review", "remember"} {
+	for _, name := range []string{"resume", "cancel", "answer", "approve-plan", "check-changes", "set-review-mode", "extend", "publish", "refresh", "revalidate", "re-review", "remember", "feedback", "accept"} {
 		name := name
 		command := &cobra.Command{Use: name + " RUN_ID", Args: cobra.ExactArgs(1)}
 		reason := command.Flags().String("reason", "", "Причина действия")
@@ -188,6 +220,11 @@ func root() *cobra.Command {
 		add := command.Flags().Int("add", 0, "Дополнительный лимит")
 		jobID := command.Flags().String("job-id", "", "Идентификатор работы")
 		remote := command.Flags().Bool("remote", false, "Обновить GitLab readback")
+		var criterion, candidate string
+		if name == "accept" {
+			command.Flags().StringVar(&criterion, "criterion", "", "Manual criterion ID")
+			command.Flags().StringVar(&candidate, "sha", "", "Candidate SHA")
+		}
 		var mode string
 		if name == "set-review-mode" {
 			command.Flags().StringVar(&mode, "review-mode", "", "Режим ревью: strict или standard")
@@ -204,6 +241,8 @@ func root() *cobra.Command {
 				revision = r.Revision
 			}
 			action := contract.Action{OperationID: c.operationID(), ExpectedRevision: revision, Action: strings.ReplaceAll(name, "-", "_")}
+			action.Params.Criterion = criterion
+			action.Params.Candidate = candidate
 			action.Params.Reason = *reason
 			action.Params.PlanVersion = *planVersion
 			action.Params.Budget = *budget

@@ -428,6 +428,12 @@ func Environment(p contract.Profile) ([]string, []string, error) {
 }
 func Secrets(p contract.Profile) []string {
 	values := map[string]bool{}
+	if p.Sources != nil {
+		values[os.Getenv(p.Sources.Jira.TokenEnv)] = true
+		if p.Sources.Confluence != nil {
+			values[os.Getenv(p.Sources.Confluence.TokenEnv)] = true
+		}
+	}
 	for _, connection := range p.Connections {
 		values[os.Getenv(connection.AuthEnv)] = true
 	}
