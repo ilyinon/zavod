@@ -64,6 +64,9 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 	}
 	transition := e.Kind == "review" || e.Kind == "done"
 	inactive := func(run contract.Run) error {
+		if run.Status == "cancelled" {
+			return s.Store.CancelJiraLease(ctx, e)
+		}
 		// Refresh and revalidation temporarily withdraw the delivery gate.
 		if transition && run.Publish && run.CandidateSHA == e.Ref &&
 			run.Status != "cancelled" && run.Status != "failed" && run.Status != "already_fixed" {
