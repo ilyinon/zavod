@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,7 +19,7 @@ import (
 )
 
 func TestNoOpRequiresCriteria(t *testing.T) {
-	for _, tc := range []string{"missing_criteria", "stable", "target_moved"} {
+	for _, tc := range []string{"missing_criteria", "stable", "target_moved", "target_pipeline_replaced"} {
 		t.Run(tc, func(t *testing.T) { testNoOp(t, tc) })
 	}
 }
@@ -45,6 +46,7 @@ func testNoOp(t *testing.T, tc string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var replaced atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		if q.Method != "GET" {
 			t.Error("unexpected write")
@@ -62,12 +64,19 @@ func testNoOp(t *testing.T, tc string) {
 			}
 			value = map[string]any{"commit": map[string]string{"id": head}}
 		case "/pipelines":
+			if replaced.Load() {
+				pipeline["id"] = 26
+				pipeline["status"] = "failed"
+			}
 			value = []any{pipeline}
 		case "/pipelines/25":
 			value = pipeline
 		case "/pipelines/25/jobs":
 			value = []any{map[string]any{"id": 2, "name": "unit", "pipeline": pipeline, "status": "success"}}
 		case "/pipelines/25/bridges":
+			if tc == "target_pipeline_replaced" {
+				replaced.Store(true)
+			}
 			if tc == "target_moved" {
 				if _, e := workspace.Git(ctx, project, "-c", "user.name=T", "-c", "user.email=t@example.org", "revert", "--no-edit", sha); e != nil {
 					t.Error(e)
@@ -104,7 +113,10 @@ func testNoOp(t *testing.T, tc string) {
 		}
 		return
 	}
-	if tc == "target_moved" {
+	if tc == "target_pipeline_replaced" && !replaced.Load() {
+		t.Fatal("pipeline race not exercised")
+	}
+	if tc == "target_moved" || tc == "target_pipeline_replaced" {
 		if r.Status != "attention_required" || r.Stop == nil || r.Stop.Category != "evidence_stale" || r.Publication != nil && r.Publication.Ready {
 			t.Fatalf("status %s stop %+v", r.Status, r.Stop)
 		}

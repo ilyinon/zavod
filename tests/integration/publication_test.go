@@ -22,7 +22,7 @@ import (
 )
 
 func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
-	for _, tc := range []string{"missing_job", "closed", "deleted", "stale_list", "open", "stale_source", "stale_before", "noop", "draft_rejected"} {
+	for _, tc := range []string{"missing_job", "closed", "deleted", "stale_list", "open", "stale_source", "stale_before", "noop", "draft_rejected", "replaced_ci", "missing_after_put"} {
 		t.Run(tc, func(t *testing.T) { testRepublish(t, tc) })
 	}
 }
@@ -61,6 +61,7 @@ func testRepublish(t *testing.T, tc string) {
 		requestText = "add missing.txt"
 	}
 	pipelineID := 25
+	currentCI := "success"
 	var origin string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/git/") {
@@ -136,6 +137,10 @@ func testRepublish(t *testing.T, tc string) {
 			mr.MergeStatus = "draft_status"
 			if !mr.Draft {
 				readyWrites++
+				if tc == "missing_after_put" {
+					missingJob = true
+					pipelineID = 26
+				}
 				mr.MergeStatus = "mergeable"
 			}
 			_ = json.NewEncoder(w).Encode(mr)
@@ -162,17 +167,21 @@ func testRepublish(t *testing.T, tc string) {
 			}
 			_ = json.NewEncoder(w).Encode([]any{map[string]any{"id": "abc", "notes": []any{map[string]any{"id": 1, "author": map[string]int{"id": 17}, "body": requestText}}}})
 		case path == "/projects/42/merge_requests/11/pipelines":
-			_ = json.NewEncoder(w).Encode([]publication.Pipeline{{ID: pipelineID, SHA: mr.SHA, Ref: mr.Source, Status: "success", Source: "push"}})
+			_ = json.NewEncoder(w).Encode([]publication.Pipeline{{ID: pipelineID, SHA: mr.SHA, Ref: mr.Source, Status: currentCI, Source: "push"}})
 		case path == pipelinePath:
-			_ = json.NewEncoder(w).Encode(publication.Pipeline{ID: pipelineID, SHA: mr.SHA, Ref: mr.Source, Status: "success", Source: "push"})
+			_ = json.NewEncoder(w).Encode(publication.Pipeline{ID: pipelineID, SHA: mr.SHA, Ref: mr.Source, Status: currentCI, Source: "push"})
 		case path == pipelinePath+"/jobs":
-			jobs := []map[string]any{{"id": 1, "name": "unit", "status": "success", "pipeline": map[string]int{"id": pipelineID}}}
+			jobs := []map[string]any{{"id": 1, "name": "unit", "status": currentCI, "pipeline": map[string]int{"id": pipelineID}}}
 			if !missingJob {
 				jobs = append(jobs, map[string]any{"id": 2, "name": "lint", "status": "success", "pipeline": map[string]int{"id": pipelineID}})
 			}
 			_ = json.NewEncoder(w).Encode(jobs)
 		case path == pipelinePath+"/bridges":
 			graphReads++
+			if tc == "replaced_ci" && !mr.Draft && pipelineID == 25 {
+				pipelineID = 26
+				currentCI = "failed"
+			}
 			if (tc == "stale_source" && !mr.Draft || tc == "stale_before" && graphReads == 2) && !changed {
 				// Simulate a concurrent contributor appending a commit during final CI graph read.
 				head, e := workspace.Git(ctx, remote, "-c", "user.name=test", "-c", "user.email=test@localhost", "commit-tree", "refs/heads/main^{tree}", "-p", mr.SHA, "-m", "follow-up")
@@ -221,6 +230,19 @@ func testRepublish(t *testing.T, tc string) {
 	a.Params.Reason = "read back lost response"
 	if _, err = svc.Action(ctx, local.ID, a); err != nil {
 		t.Fatal(err)
+	}
+	if tc == "replaced_ci" || tc == "missing_after_put" {
+		halted := waitRun(t, ctx, s, local.ID, "attention_required")
+		mu.Lock()
+		defer mu.Unlock()
+		reason := "evidence_stale"
+		if tc == "missing_after_put" {
+			reason = "ci_required_job_missing"
+		}
+		if halted.Stop == nil || halted.Stop.Category != reason || !mr.Draft || halted.Publication.Ready || halted.CandidateSHA != mr.SHA || pipelineID != 26 || readyWrites != 1 || halted.Gates["publication"].SHA != "" {
+			t.Fatalf("unsafe pipeline change: stop=%+v draft=%t writes=%d publication=%+v", halted.Stop, mr.Draft, readyWrites, halted.Publication)
+		}
+		return
 	}
 	if tc == "stale_before" || tc == "stale_source" {
 		halted := waitRun(t, ctx, s, local.ID, "attention_required")

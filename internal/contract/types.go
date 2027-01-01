@@ -168,6 +168,7 @@ func (r Run) DeliveryTime() string {
 }
 
 type Publication struct {
+	ReadyPending      bool                   `json:"ready_pending,omitempty"`
 	DeliveredAt       string                 `json:"delivered_at,omitempty"`
 	Evidence          map[string]JobEvidence `json:"job_evidence,omitempty"`
 	Outcome           string                 `json:"ci_outcome,omitempty"`

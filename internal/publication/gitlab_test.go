@@ -154,3 +154,37 @@ func TestCITraceRedactedBeforeTruncation(t *testing.T) {
 		}
 	}
 }
+
+func TestDeliveryRejectsSamePipelineChanges(t *testing.T) {
+	for _, tc := range []string{"retry", "status"} {
+		t.Run(tc, func(t *testing.T) {
+			c, r, db, _ := fixtureClient(t, false)
+			ctx := context.Background()
+			if ready, err := c.Observe(ctx, r, true); !ready || err != nil {
+				t.Fatalf("initial verification: %v %v", ready, err)
+			}
+			orig := c.HTTP.Transport
+			c.HTTP.Transport = fixtureTransport(func(q *http.Request) (*http.Response, error) {
+				if tc == "retry" && strings.HasSuffix(q.URL.Path, "/25/jobs") {
+					return auditReply(t, []any{map[string]any{"id": 102, "name": "unit", "status": "success", "pipeline": map[string]int{"id": 25}}})
+				}
+				if tc == "status" && strings.HasSuffix(q.URL.Path, "/pipelines/25") {
+					return auditReply(t, Pipeline{ID: 25, SHA: r.CandidateSHA, Ref: r.Branch, Status: "failed"})
+				}
+				return orig.RoundTrip(q)
+			})
+			var failure *contract.Error
+			if err := c.ConfirmDelivery(ctx, r); !errors.As(err, &failure) || failure.Code != "evidence_stale" {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			saved, err := db.Get(ctx, r.ID)
+			if err != nil || saved.Publication.Ready {
+				t.Fatal(saved.Publication, err)
+			}
+			mr, err := c.readMR(ctx, r, r.Publication)
+			if err != nil || !mr.Draft {
+				t.Fatal(mr, err)
+			}
+		})
+	}
+}
