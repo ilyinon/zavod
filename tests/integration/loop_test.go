@@ -116,6 +116,12 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 		}
 		result = map[string]any{"plan_markdown": plan, "blockers": []string{}}
 	case "author":
+		if strings.Contains(string(prompt), "fixture_ignored") {
+			if err = os.WriteFile(filepath.Join(root, "generated.go"), []byte("package demo\nfunc generated() int { return 1 }\n"), 0644); err != nil {
+				panic(err)
+			}
+		}
+		revert := strings.Contains(string(prompt), "fixture_revert") && !strings.Contains(string(prompt), "fixture finding")
 		if probeCase {
 			src := "package sample\nfunc Value()int{return 0}\n"
 			if strings.Contains(string(prompt), "fixture finding") || strings.Contains(string(prompt), "Frozen failing regression") {
@@ -144,6 +150,16 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 			}
 		} else if err = os.WriteFile(filepath.Join(root, "implemented.txt"), []byte("done\n"), 0644); err != nil {
 			panic(err)
+		}
+		if strings.Contains(string(prompt), "fixture_postreview") {
+			if err = os.WriteFile(filepath.Join(root, "implemented.txt"), []byte("done\n\n"), 0644); err != nil {
+				panic(err)
+			}
+		}
+		if revert {
+			if err = os.WriteFile(filepath.Join(root, "implemented.txt"), []byte("temporary\n"), 0644); err != nil {
+				panic(err)
+			}
 		}
 		result = map[string]any{"summary": "Реализовано", "blockers": []string{}, "commit_message": "test: implement task"}
 		if strings.Contains(string(prompt), "fixture_author_cannot_run_checks") {

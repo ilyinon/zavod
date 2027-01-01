@@ -255,3 +255,80 @@ func TestProviderFallback(t *testing.T) {
 	}
 	t.Fatal("expected primary then fallback")
 }
+
+func TestCandidateTreeEvidence(t *testing.T) {
+	for _, tc := range []string{"ignored", "revert"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := context.Background()
+			db, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			svc := control.New(ctx, db)
+			defer svc.Shutdown()
+			project := repo(t)
+			files := map[string]string{"implemented.txt": "done\n"}
+			p := profile(t)
+			p.Criteria = nil
+			task := "create missing.txt fixture_" + tc
+			p.Checks.Required = []contract.Command{{ID: "file", Argv: []string{"test", "-f", "implemented.txt"}}}
+			if tc == "ignored" {
+				files = map[string]string{"go.mod": "module example.org/demo\n\ngo 1.23\n", "demo.go": "package demo\nfunc Value() int {return generated()}\n", ".gitignore": "generated.go\n"}
+				task = "Fix compilation and add implemented.txt fixture_ignored fixture_persistent"
+				p.Limits.CheckCycles = 1
+				p.Checks.Required = []contract.Command{{ID: "build", Argv: []string{"go", "build", "."}}}
+			}
+			if tc == "revert" {
+				task += " fixture_major_once fixture_noop"
+			}
+			for name, data := range files {
+				if err = os.WriteFile(filepath.Join(project, name), []byte(data), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			git := func(dir string, args ...string) string {
+				out, err := workspace.Git(ctx, dir, args...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			git(project, "add", ".")
+			git(project, "-c", "user.name=T", "-c", "user.email=t@localhost", "commit", "-m", "existing")
+			receipt, err := svc.Create(ctx, contract.CreateRun{OperationID: contract.ID(), Key: "TEST-1", Repo: project, Base: "main", Task: task, Profile: p})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc.Engine.Execute(ctx, receipt.RunID)
+			r, err := db.Get(ctx, receipt.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			work := filepath.Join(db.RunDir(r.ID), "work")
+			if tc == "revert" {
+				if git(work, "rev-list", "--count", r.BaseSHA+".."+r.CandidateSHA) != "2" || git(work, "diff", "--name-only", r.BaseSHA, r.CandidateSHA) != "" || r.Stop == nil || r.Stop.Category != "insufficient_evidence" {
+					t.Fatalf("expected rejection of empty diff: %s %+v", r.Status, r.Stop)
+				}
+				return
+			}
+			if _, err = os.Stat(filepath.Join(work, "generated.go")); err != nil {
+				t.Fatal(err)
+			}
+			artifacts, err := db.Artifacts(ctx, r.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range artifacts {
+				if a.Kind == "check:build" {
+					_, data, err := db.Artifact(ctx, a.ID)
+					if err != nil || !strings.Contains(string(data), "undefined: generated") || r.Status != "attention_required" || r.Gates["checks"].SHA != "" {
+						t.Fatalf("status=%s err=%v build=%s", r.Status, err, data)
+					}
+					return
+				}
+			}
+			t.Fatal("missing build artifact", r.Stop)
+		})
+	}
+}

@@ -281,7 +281,7 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 		if err := workspace.Prepare(ctx, e.Store.RunDir(r.ID), r); err != nil {
 			return err
 		}
-		if err := e.commands(ctx, r, r.Profile.Checks.Setup, nil); err != nil {
+		if err := e.commands(ctx, r, filepath.Join(e.Store.RunDir(r.ID), "work"), r.Profile.Checks.Setup, nil); err != nil {
 			return err
 		}
 		return e.phase(ctx, r, "plan")
@@ -376,7 +376,11 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 				return err
 			}
 		}
-		if r.CandidateSHA == r.BaseSHA {
+		same, err := workspace.SameTree(ctx, filepath.Join(e.Store.RunDir(r.ID), "work"), r.BaseSHA, r.CandidateSHA)
+		if err != nil {
+			return err
+		}
+		if same {
 			if len(r.Profile.Criteria) == 0 {
 				return contract.Fail("insufficient_evidence", "already_fixed requires an explicit acceptance criterion checked at the target SHA")
 			}
@@ -1040,13 +1044,12 @@ func (e *Engine) environment(r contract.Run) string {
 	}
 	return contract.Digest(values)
 }
-func (e *Engine) commands(ctx context.Context, r contract.Run, commands []contract.Command, evidence map[string]string) error {
+func (e *Engine) commands(ctx context.Context, r contract.Run, work string, commands []contract.Command, evidence map[string]string) error {
 	env, secrets, err := workspace.Environment(r.Profile)
 	if err != nil {
 		return err
 	}
 	for _, command := range commands {
-		work := filepath.Join(e.Store.RunDir(r.ID), "work")
 		workPath, runPath := work, e.Store.RunDir(r.ID)
 		isolated := r.Profile.Execution.Mode == "docker"
 		if isolated {
@@ -1174,21 +1177,29 @@ func (e *Engine) checks(ctx context.Context, r contract.Run) error {
 			return err
 		}
 	}
+	checkout, err := workspace.CheckCheckout(ctx, e.Store.RunDir(r.ID), r)
+	if err != nil {
+		return fmt.Errorf("verification checkout: %w", err)
+	}
+	defer os.RemoveAll(checkout)
 	beforeEnv := e.environment(r)
-	checkErr := e.commands(ctx, r, r.Profile.Checks.Before, nil)
+	checkErr := e.commands(ctx, r, checkout, r.Profile.Checks.Before, nil)
 	if checkErr == nil && len(r.Profile.Checks.Before) > 0 {
-		if err := workspace.Clean(ctx, work, r.CandidateSHA, r.Branch); err != nil {
+		if err := workspace.Clean(ctx, checkout, r.CandidateSHA, r.Branch); err != nil {
 			checkErr = contract.Fail("dirty_check", "before: "+err.Error())
 		}
 	}
 	if checkErr == nil {
-		checkErr = e.commands(ctx, r, required, requiredEvidence)
+		checkErr = e.commands(ctx, r, checkout, required, requiredEvidence)
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Duration(r.Profile.Timeouts.Check)*time.Second)
-	cleanupErr := e.commands(cleanupCtx, r, r.Profile.Checks.After, nil)
+	cleanupErr := e.commands(cleanupCtx, r, checkout, r.Profile.Checks.After, nil)
 	cancel()
 	if cleanupErr != nil {
 		checkErr = fmt.Errorf("cleanup: %w; checks: %v", cleanupErr, checkErr)
+	}
+	if err := workspace.Clean(ctx, checkout, r.CandidateSHA, r.Branch); err != nil {
+		return contract.Fail("dirty_check", err.Error())
 	}
 	if err := workspace.Clean(ctx, work, r.CandidateSHA, r.Branch); err != nil {
 		return err
