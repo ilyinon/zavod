@@ -117,6 +117,11 @@ func root() *cobra.Command {
 		return c.call(cmd.Context(), "POST", "/runs", input)
 	})
 	runs.AddCommand(start)
+	metrics := &cobra.Command{Use: "metrics RUN_ID", Args: cobra.ExactArgs(1), Short: "Расход токенов и результаты ревью по ролям"}
+	metrics.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+		return c.call(cmd.Context(), "GET", "/runs/"+args[0]+"/metrics", nil)
+	})
+	runs.AddCommand(metrics)
 	for _, name := range []string{"status", "list"} {
 		name := name
 		command := &cobra.Command{Use: name + map[string]string{"status": " RUN_ID"}[name], Args: cobra.NoArgs}
@@ -132,7 +137,7 @@ func root() *cobra.Command {
 		})
 		runs.AddCommand(command)
 	}
-	for _, name := range []string{"resume", "cancel", "answer", "approve-plan", "check-changes", "set-review-mode", "extend", "publish", "refresh"} {
+	for _, name := range []string{"resume", "cancel", "answer", "approve-plan", "check-changes", "set-review-mode", "extend", "publish", "refresh", "revalidate", "re-review"} {
 		name := name
 		command := &cobra.Command{Use: name + " RUN_ID", Args: cobra.ExactArgs(1)}
 		reason := command.Flags().String("reason", "", "Причина действия")

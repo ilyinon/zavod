@@ -19,10 +19,16 @@ type Connection struct {
 	OutputFormat   string `json:"output_format,omitempty"`
 	AuthEnv        string `json:"auth_env,omitempty"`
 }
+type Pricing struct {
+	Input  *float64 `json:"input"`
+	Cached *float64 `json:"cached_input,omitempty"`
+	Output *float64 `json:"output"`
+}
 type Model struct {
-	Connection      string `json:"connection"`
-	Model           string `json:"model"`
-	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	Pricing         *Pricing `json:"usd_per_million,omitempty"`
+	Connection      string   `json:"connection"`
+	Model           string   `json:"model"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
 }
 type Command struct {
 	ID           string   `json:"id"`
@@ -104,6 +110,9 @@ func (p Profile) Validate(publish bool) error {
 		c, connected := p.Connections[m.Connection]
 		if !ok || !connected || strings.TrimSpace(m.Model) == "" || strings.ContainsRune(m.Model, 0) || c.MaxConcurrency < 1 {
 			return fmt.Errorf("неверная модель/connection роли %s", role)
+		}
+		if price := m.Pricing; price != nil && (price.Input == nil || price.Output == nil || *price.Input < 0 || *price.Output < 0 || price.Cached != nil && *price.Cached < 0) {
+			return fmt.Errorf("неверные ставки usd_per_million для %s", role)
 		}
 		switch m.ReasoningEffort {
 		case "", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":

@@ -1,0 +1,117 @@
+package control
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"reviewloop/internal/contract"
+	"reviewloop/internal/store"
+)
+
+func TestCancelReplayDoesNotStopLaterAttempt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := New(ctx, db)
+	defer s.Shutdown()
+	r := contract.Run{ID: contract.ID(), Status: "running"}
+	res, err := db.Create(ctx, r, contract.ID(), "original", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := contract.Action{OperationID: contract.ID(), Action: "cancel", ExpectedRevision: res.Revision}
+	a.Params.Reason = "first"
+	orig, err := s.Action(ctx, r.ID, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Update(ctx, r.ID, func(current *contract.Run) error { current.Status = "running"; current.Stop = nil; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	worker, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	s.active[r.ID] = active{run: r, cancel: stop, done: done}
+	defer close(done)
+	defer stop()
+	dup, err := s.Action(ctx, r.ID, a)
+	if err != nil || dup.Revision != orig.Revision || worker.Err() != nil {
+		t.Fatalf("cancel replay affected later attempt: %v %v", err, worker.Err())
+	}
+}
+
+type readbackTransport struct{ calls int }
+
+func (rt *readbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.calls++
+	if req.Method != http.MethodGet {
+		return nil, errors.New("unexpected write")
+	}
+	body := `{"iid":11,"project_id":42,"source_branch":"feature","target_branch":"main","state":"opened","sha":"candidate","web_url":"https://gitlab.fixture/mr/11","author":{"id":7},"detailed_merge_status":"mergeable"}`
+	switch {
+	case strings.Contains(req.URL.Path, "/branches/main"):
+		body = `{"commit":{"id":"target"}}`
+	case strings.Contains(req.URL.Path, "/branches/feature"):
+		body = `{"commit":{"id":"candidate"}}`
+	case strings.HasSuffix(req.URL.Path, "/pipelines"):
+		body = `[{"id":25,"sha":"candidate","ref":"feature","status":"success"}]`
+	case strings.HasSuffix(req.URL.Path, "/pipelines/25"):
+		body = `{"id":25,"sha":"candidate","ref":"feature","status":"success"}`
+	case strings.HasSuffix(req.URL.Path, "/jobs"):
+		body = `[{"name":"unit","id":1,"status":"success","pipeline":{"id":25}}]`
+	}
+	return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestRemoteRefreshKeepsEvidenceAndBudgets(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := New(ctx, db)
+	defer s.Shutdown()
+	rt := &readbackTransport{}
+	s.Engine.Publication.HTTP.Transport = rt
+	t.Setenv("TEST_READBACK", "fixture")
+	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", CandidateSHA: "candidate", Branch: "feature", Publish: true,
+		Publication: &contract.Publication{Ready: true, MRIID: 11, UserID: 7, TargetSHA: "target"},
+		Gates:       map[string]contract.Gate{"checks": {Target: "previous-session", SHA: "candidate"}, "code": {SHA: "candidate"}, "publication": {SHA: "candidate"}},
+		Budgets:     map[string]contract.Budget{"code_rounds": {Consumed: 2, Limit: 3}}}
+	r.Profile.GitLab = &contract.GitLab{BaseURL: "https://gitlab.fixture", ProjectID: 42, TargetBranch: "main", PipelineKind: "branch", RequiredJobs: []string{"unit"}, AuthEnv: "TEST_READBACK"}
+	res, err := db.Create(ctx, r, contract.ID(), "original", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := contract.Action{OperationID: contract.ID(), ExpectedRevision: res.Revision, Action: "refresh_remote"}
+	if _, err = s.Action(ctx, r.ID, a); err != nil {
+		t.Fatal(err)
+	}
+	s.Engine.Execute(ctx, r.ID)
+	after, err := db.Get(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.calls != 6 || after.Publication.PipelineID != 25 || after.Status != "delivered" || after.Publication.Ready || after.Publication.StaleReason == "" || after.RefreshOnly || len(after.Gates) != 3 || after.Budgets["code_rounds"].Consumed != 2 {
+		t.Fatalf("unexpected readback: %+v calls=%d", after, rt.calls)
+	}
+	a = contract.Action{OperationID: contract.ID(), ExpectedRevision: after.Revision, Action: "re_review"}
+	if _, err = s.Action(ctx, r.ID, a); err == nil {
+		t.Fatal("stale checks accepted")
+	}
+	a.OperationID = contract.ID()
+	a.Action = "revalidate"
+	accepted, err := s.Action(ctx, r.ID, a)
+	if err != nil || accepted.Run.Phase != "checks" || accepted.Run.Status != "queued" || len(accepted.Run.Gates) > 0 {
+		t.Fatalf("expected explicit checks: %+v %v", accepted, err)
+	}
+}

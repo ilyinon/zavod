@@ -185,6 +185,8 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 		p.ExpectedRemoteSHA = remote
 		p.CandidateSHA = r.CandidateSHA
 	}
+	p.Ready = false
+	p.StaleReason = ""
 	p.Status = "intent"
 	if err = c.save(ctx, r.ID, p); err != nil {
 		return err
@@ -243,13 +245,16 @@ func (c *Client) readMR(ctx context.Context, r contract.Run, p *contract.Publica
 func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool, error) {
 	g := r.Profile.GitLab
 	p := r.Publication
-	if p == nil {
+	if p == nil || g == nil {
 		return false, fmt.Errorf("отсутствует публикация")
 	}
 	mr, err := c.readMR(ctx, r, p)
 	if err != nil {
 		return false, err
 	}
+	p.Ready = false
+	p.MergeStatus = mr.MergeStatus
+	p.StaleReason = ""
 	sha, err := c.branch(ctx, g, r.Branch)
 	if err != nil || sha != r.CandidateSHA {
 		return false, fmt.Errorf("source SHA изменился")
@@ -286,17 +291,28 @@ func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool,
 		}
 	}
 	if chosen == nil {
-		return false, nil
+		p.Status = "waiting"
+		p.PipelineID = 0
+		p.PipelineSHA = ""
+		p.Jobs = nil
+		p.ObservedAt = contract.Now()
+		return false, c.save(ctx, r.ID, p)
 	}
-	if err = c.request(ctx, g, "GET", projectPath(g)+"/pipelines/"+strconv.Itoa(chosen.ID), nil, chosen); err != nil {
+	expected := *chosen
+	chosen = &Pipeline{}
+	if err = c.request(ctx, g, "GET", projectPath(g)+"/pipelines/"+strconv.Itoa(expected.ID), nil, chosen); err != nil {
 		return false, err
+	}
+	if chosen.ID != expected.ID || chosen.SHA != expected.SHA || (g.PipelineKind == "branch" && chosen.Ref != r.Branch) {
+		return false, contract.Fail("evidence_stale", "GitLab вернул другой pipeline или SHA")
 	}
 	p.PipelineID = chosen.ID
 	p.PipelineSHA = chosen.SHA
 	p.TargetSHA = target
 	p.Status = chosen.Status
+	p.Jobs = nil
 	p.ObservedAt = contract.Now()
-	if chosen.Status == "failed" || chosen.Status == "canceled" {
+	if !r.RefreshOnly && (chosen.Status == "failed" || chosen.Status == "canceled") {
 		p.Ready = false
 		if err = c.save(ctx, r.ID, p); err != nil {
 			return false, err
@@ -337,7 +353,14 @@ func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool,
 		return false, err
 	}
 	p.Jobs = states
+	if r.RefreshOnly {
+		p.Ready = all && !mr.Draft && mergeAllowed(mr.MergeStatus)
+		return p.Ready, nil
+	}
 	if all && ready {
+		if mergePending(mr.MergeStatus) {
+			return false, c.save(ctx, r.ID, p)
+		}
 		if mr.Draft {
 			title := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(mr.Title, "Draft:"), "WIP:"))
 			if err = c.request(ctx, g, "PUT", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), map[string]any{"title": title}, nil); err != nil {
@@ -351,7 +374,11 @@ func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool,
 				return false, fmt.Errorf("MR остался draft")
 			}
 		}
-		if mr.MergeStatus != "mergeable" && mr.MergeStatus != "not_approved" && mr.MergeStatus != "ci_must_pass" {
+		p.MergeStatus = mr.MergeStatus
+		if mergePending(mr.MergeStatus) {
+			return false, c.save(ctx, r.ID, p)
+		}
+		if !mergeAllowed(mr.MergeStatus) {
 			return false, fmt.Errorf("MR merge status: %s", mr.MergeStatus)
 		}
 		p.Ready = true
@@ -363,4 +390,17 @@ func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool,
 		return false, err
 	}
 	return all, nil
+}
+
+// GitLab approvals remain a human action. A CI blocker is never ready.
+func mergeAllowed(status string) bool {
+	return status == "mergeable" || status == "not_approved"
+}
+
+func mergePending(status string) bool {
+	switch status {
+	case "ci_must_pass", "ci_still_running", "checking", "preparing", "approvals_syncing", "security_policy_pipeline_check":
+		return true
+	}
+	return false
 }

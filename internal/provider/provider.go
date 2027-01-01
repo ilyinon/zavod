@@ -21,6 +21,7 @@ import (
 )
 
 type Request struct {
+	Usage        *contract.Usage
 	Job          contract.Job
 	Profile      contract.Profile
 	Root         string
@@ -36,6 +37,7 @@ type Client struct {
 type slot struct {
 	active  int
 	limit   int
+	limits  map[int]int
 	changed chan struct{}
 }
 
@@ -65,36 +67,11 @@ func (c *Client) Call(ctx context.Context, request Request) ([]byte, []byte, err
 			limit = min(limit, other.MaxConcurrency)
 		}
 	}
-	c.mu.Lock()
-	resource := c.slots[key]
-	if resource == nil {
-		resource = &slot{limit: limit, changed: make(chan struct{})}
-		c.slots[key] = resource
+	release, err := c.acquire(ctx, key, limit)
+	if err != nil {
+		return nil, nil, err
 	}
-	resource.limit = min(resource.limit, limit)
-	c.mu.Unlock()
-	for {
-		c.mu.Lock()
-		if resource.active < resource.limit {
-			resource.active++
-			c.mu.Unlock()
-			break
-		}
-		changed := resource.changed
-		c.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, nil, ctx.Err()
-		case <-changed:
-		}
-	}
-	defer func() {
-		c.mu.Lock()
-		resource.active--
-		close(resource.changed)
-		resource.changed = make(chan struct{})
-		c.mu.Unlock()
-	}()
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -151,13 +128,17 @@ func codex(ctx context.Context, r Request, c contract.Connection, model contract
 	scanner.Buffer(make([]byte, 4096), process.OutputLimit+1)
 	for scanner.Scan() {
 		var item struct {
-			Type string `json:"type"`
+			Type  string          `json:"type"`
+			Usage json.RawMessage `json:"usage"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &item) == nil {
 			if item.Type == "turn.failed" || item.Type == "error" {
 				return nil, log, fmt.Errorf("Codex terminal error: %s", scanner.Text())
 			}
-			completed = completed || item.Type == "turn.completed"
+			if item.Type == "turn.completed" {
+				completed = true
+				recordUsage(r.Usage, item.Usage)
+			}
 		}
 	}
 	if err = scanner.Err(); err != nil {
@@ -222,6 +203,10 @@ func (c *Client) httpCall(ctx context.Context, r Request, connection contract.Co
 			}
 			req.Header.Set("Authorization", "Bearer "+secret)
 		}
+		// Until decoded, this turn has unknown usage, including transport errors.
+		if r.Usage != nil {
+			r.Usage.Missing++
+		}
 		response, err := c.HTTP.Do(req)
 		if err != nil {
 			return nil, transcript.Bytes(), fmt.Errorf("network: %w", err)
@@ -257,6 +242,10 @@ func (c *Client) httpCall(ctx context.Context, r Request, connection contract.Co
 		if err = json.Unmarshal(data, &reply); err != nil {
 			return nil, transcript.Bytes(), err
 		}
+		if r.Usage != nil {
+			r.Usage.Missing--
+		}
+		recordUsage(r.Usage, reply["usage"])
 		var final string
 		calls := 0
 		if connection.API == "responses" {

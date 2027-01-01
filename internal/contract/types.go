@@ -102,7 +102,15 @@ type Decision struct {
 	Verdict   string `json:"verdict"`
 	Evidence  string `json:"evidence"`
 }
+type Usage struct {
+	Input   int64 `json:"input_tokens"`
+	Cached  int64 `json:"cached_input_tokens"`
+	Output  int64 `json:"output_tokens"`
+	Turns   int   `json:"turns"`
+	Missing int   `json:"missing_turns"`
+}
 type Job struct {
+	Usage        *Usage `json:"usage,omitempty"`
 	ID           string `json:"id"`
 	RunID        string `json:"run_id"`
 	Kind         string `json:"kind"`
@@ -120,6 +128,8 @@ type Job struct {
 	FinishedAt   string `json:"finished_at,omitempty"`
 }
 type Publication struct {
+	MergeStatus       string            `json:"merge_status,omitempty"`
+	StaleReason       string            `json:"stale_reason,omitempty"`
 	OperationID       string            `json:"operation_id"`
 	UserID            int               `json:"user_id"`
 	MRIID             int               `json:"mr_iid"`
@@ -156,6 +166,8 @@ func (mode ReviewMode) Blocks(finding Finding, decision Decision) bool {
 }
 
 type Run struct {
+	RefreshOnly           bool              `json:"refresh_only,omitempty"`
+	CIDeadline            int64             `json:"ci_deadline_ms,omitempty"`
 	ID                    string            `json:"id"`
 	Key                   string            `json:"key"`
 	Repo                  string            `json:"repo"`
@@ -215,12 +227,12 @@ func (r *Run) Actions() {
 			}
 		}
 	case "verified_local":
-		r.AllowedActions = []string{"answer"}
+		r.AllowedActions = []string{"answer", "revalidate", "re_review"}
 		if r.Profile.GitLab != nil {
-			r.AllowedActions = []string{"publish", "answer"}
+			r.AllowedActions = []string{"publish", "answer", "revalidate", "re_review"}
 		}
 	case "delivered":
-		r.AllowedActions = []string{"refresh_remote"}
+		r.AllowedActions = []string{"refresh_remote", "revalidate", "re_review"}
 	}
 	switch r.Status {
 	case "queued", "running", "attention_required", "interrupted":

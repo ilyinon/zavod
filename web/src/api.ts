@@ -59,6 +59,8 @@ export type Run = {
   review_mode?: ReviewMode;
   publication: {
     mr_iid: number;
+    stale_reason?: string;
+    merge_status?: string;
     mr_url: string;
     pipeline_id: number;
     status: string;

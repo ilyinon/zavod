@@ -47,8 +47,13 @@ func Open(dir string) (*Store, error) {
 	}
 	_, err = db.Exec(`
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, data BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS runs_status ON runs(json_extract(CAST(data AS TEXT), '$.status'));
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), logical_key TEXT NOT NULL, data BLOB NOT NULL, UNIQUE(run_id,logical_key));
 CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id), status TEXT NOT NULL, data BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS attempts_job ON attempts(job_id);
+CREATE TABLE IF NOT EXISTS review_outcomes(
+ run_id TEXT NOT NULL REFERENCES runs(id), finding_id TEXT NOT NULL, reviewer TEXT NOT NULL,
+ fingerprint TEXT NOT NULL, verdict TEXT NOT NULL, PRIMARY KEY(run_id,finding_id));
 CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), path TEXT NOT NULL, data BLOB NOT NULL, UNIQUE(run_id,path));
 CREATE TABLE IF NOT EXISTS controls(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data BLOB NOT NULL);
@@ -117,6 +122,15 @@ func (s *Store) Get(ctx context.Context, id string) (contract.Run, error) {
 	return r, tx.Commit()
 }
 func (s *Store) Update(ctx context.Context, id string, fn func(*contract.Run) error) error {
+	return s.update(ctx, id, fn, nil)
+}
+
+// UpdateReview stores the verdicts atomically with the phase transition.
+func (s *Store) UpdateReview(ctx context.Context, id string, fn func(*contract.Run) error) error {
+	return s.update(ctx, id, fn, recordOutcomes)
+}
+
+func (s *Store) update(ctx context.Context, id string, fn func(*contract.Run) error, after func(context.Context, *sql.Tx, contract.Run) error) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -128,6 +142,11 @@ func (s *Store) Update(ctx context.Context, id string, fn func(*contract.Run) er
 	}
 	if err = fn(&r); err != nil {
 		return err
+	}
+	if after != nil {
+		if err = after(ctx, tx, r); err != nil {
+			return err
+		}
 	}
 	if err = writeRun(ctx, tx, &r, "run.changed"); err != nil {
 		return err
@@ -541,6 +560,9 @@ func (s *Store) Reserve(ctx context.Context, id, kind, role, target string, roun
 	if j.Attempts >= j.AttemptLimit {
 		return j, &contract.Error{Code: "budget_exhausted", Message: "исчерпаны попытки работы", Details: j.ID}
 	}
+	j.Usage = nil
+	j.FinishedAt = ""
+	j.ArtifactID = ""
 	j.Attempts++
 	j.AttemptID = contract.ID()
 	j.Status = "pending"

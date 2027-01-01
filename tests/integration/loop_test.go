@@ -252,6 +252,10 @@ func TestAC01LocalCycle(t *testing.T) {
 			}
 		}
 	}
+	metrics, err := db.Metrics(ctx, run.ID)
+	if err != nil || metrics.Total.Attempts != 10 || metrics.Total.Input != 100 || metrics.Total.Output != 100 || metrics.Total.Cost != nil || metrics.Total.UnknownUsage != 0 {
+		t.Fatalf("metrics: %+v, %v", metrics, err)
+	}
 	if reviews != 8 {
 		t.Fatalf("got %d reviews", reviews)
 	}
@@ -279,7 +283,7 @@ func TestAC06ResponsesToolLoop(t *testing.T) {
 		turn++
 		w.Header().Set("Content-Type", "application/json")
 		if turn == 1 {
-			fmt.Fprint(w, `{"status":"completed","output":[{"type":"reasoning","id":"rs_1","summary":[]},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"marker.txt\"}"}]}`)
+			fmt.Fprint(w, `{"status":"completed","usage":{"input_tokens":20,"output_tokens":2},"output":[{"type":"reasoning","id":"rs_1","summary":[]},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"marker.txt\"}"}]}`)
 			return
 		}
 		var items []map[string]any
@@ -289,7 +293,7 @@ func TestAC06ResponsesToolLoop(t *testing.T) {
 		if len(items) != 4 || items[1]["type"] != "reasoning" || items[3]["call_id"] != "call_1" {
 			t.Errorf("lost response ordering: %s", body["input"])
 		}
-		fmt.Fprint(w, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"plan_markdown\":\"marker read\",\"blockers\":[]}"}]}]}`)
+		fmt.Fprint(w, `{"status":"completed","usage":{"input_tokens":20,"output_tokens":2},"output":[{"type":"message","content":[{"type":"output_text","text":"{\"plan_markdown\":\"marker read\",\"blockers\":[]}"}]}]}`)
 	}))
 	defer server.Close()
 	t.Setenv("SCOPED_TOKEN", "scoped-secret")
@@ -300,9 +304,13 @@ func TestAC06ResponsesToolLoop(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "marker.txt"), []byte("marker"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := provider.New().Call(context.Background(), provider.Request{Job: contract.Job{ID: contract.ID(), AttemptID: contract.ID(), Role: "planner", Target: "target"}, Profile: p, Root: root, ExecutionDir: t.TempDir(), Prompt: "Read marker then return plan JSON"})
+	var usage contract.Usage
+	_, _, err := provider.New().Call(context.Background(), provider.Request{Usage: &usage, Job: contract.Job{ID: contract.ID(), AttemptID: contract.ID(), Role: "planner", Target: "target"}, Profile: p, Root: root, ExecutionDir: t.TempDir(), Prompt: "Read marker then return plan JSON"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if usage.Turns != 2 || usage.Input != 40 || usage.Output != 4 {
+		t.Fatal(usage)
 	}
 	if turn != 2 {
 		t.Fatalf("turns %d", turn)
@@ -721,6 +729,10 @@ func TestReviewModes(t *testing.T) {
 				}
 			}
 			finished := waitRun(t, ctx, db, receipt.RunID, "verified_local")
+			metrics, err := db.Metrics(ctx, finished.ID)
+			if err != nil || metrics.Total.Minor != 1 || metrics.Roles["review_correctness"].Minor != 1 {
+				t.Fatalf("lost adjudication: %+v %v", metrics, err)
+			}
 			if count := finished.Budgets["code_rounds"].Consumed; count != tc.wantRounds {
 				t.Fatalf("wanted %d code rounds, got %d", tc.wantRounds, count)
 			}
