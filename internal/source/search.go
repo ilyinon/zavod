@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"fmt"
+	"log"
 	"time"
 )
 
@@ -48,7 +49,8 @@ func (c Client) Search(ctx context.Context, jql string, accept func(IssueHit) er
 		}
 		for _, hit := range page.Issues {
 			if !issueKey.MatchString(hit.Key) || hit.ID == "" {
-				return fmt.Errorf("invalid Jira search hit")
+				log.Print("Skipping malformed Jira search hit")
+				continue
 			}
 			if err := accept(hit); err != nil {
 				return err

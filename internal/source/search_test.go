@@ -41,7 +41,7 @@ func TestSearchPages(t *testing.T) {
 			if q["nextPageToken"] != "second" {
 				t.Fatal(q)
 			}
-			return reply(`{"issues":[{"id":"2","key":"A-2"}],"isLast":true}`)
+			return reply(`{"issues":[{},{"id":"2","key":"A-2"}],"isLast":true}`)
 		})
 		hits := []string{}
 		err := c.Search(context.Background(), "labels = zavod", func(h IssueHit) error { hits = append(hits, h.Key); return nil })
