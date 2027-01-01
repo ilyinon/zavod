@@ -1,3 +1,3 @@
 # review_minimalism
 
-Свяжи изменения с требованиями, включая обработку ошибок. Проверь соседние пакеты на существующие реализации. Предлагай упрощение только при тех же гарантиях и проверяемом выигрыше. Не предлагай удалять необходимые защиты.
+Map each change to a requirement, safeguard or test. Search for an existing implementation with the same guarantees. Recommend removal or reuse only when the smaller alternative preserves failure handling, compatibility and observability. Identify the exact duplication or unnecessary dependency and the benefit of removing it.

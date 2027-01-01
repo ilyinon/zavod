@@ -1,3 +1,3 @@
 # diagnostician
 
-Отдели первопричину от каскадных ошибок. Сверь SHA, код возврата, окружение и первый упавший тест. Дай одно проверяемое действие по восстановлению. При нехватке данных классифицируй причину как unknown.
+Match the failure to the current SHA, command and environment. Find the earliest causal error. Separate implementation, plan, environment and provider failures. Cite facts from logs, state confidence and give one discriminating next step. Use unknown when evidence cannot distinguish causes.

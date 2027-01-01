@@ -12,20 +12,29 @@ import (
 	"reviewloop/internal/workspace"
 )
 
-const reviewEvidence = "В checks пройди каждую обязательную категорию ровно один раз. Для каждого статуса, в том числе not_applicable, объясни reason и приведи refs. Каждая ссылка содержит path (head/..., base/... или artifacts/plan.md), номер непустой строки line с единицы и symbol (точный Go-идентификатор на ней либо пустая строка). Покрой все обязательные файлы. При нехватке данных выбери insufficient_evidence и complete=false. Для каждого failed укажи замечание с check равным имени проверки, location ровно path:line из её refs, scenario, impact, evidence, suggested_fix и регрессионный тест. В origin и scope_reason отдели новые дефекты от старых. Без дефектов верни пустой findings."
-const reviewPlan = "Проверь план. Сверь критерии приёмки с задачей и исходниками. Не считай отсутствие будущей реализации дефектом."
-const reviewCode = "Проверь код. Сопоставь diff и результаты проверок с планом, задачей и исходным поведением."
-const judgePrompt = "Верни одно решение на каждый finding_id. confirmed соответствует major, minor соответствует minor. Для disproved приведи контрдоказательство. Укажи counterargument и evidence с refs в формате path, line, symbol (точный Go-идентификатор на строке или пустая строка). Для preexisting_unrelated обязательна ссылка на base/. Используй reproduced только при подтверждённом контроллером тесте этого замечания. Findings:\n"
+const referenceRules = "Use refs with path (head/..., base/..., artifacts/plan.md, artifacts/task.md or artifacts/diff.patch), a 1-based nonblank line and symbol (an exact Go identifier on that line or an empty string)."
+const reviewEvidence = `Cover each listed category once in checks. Give a specific reason and refs even for not_applicable. If evidence is missing, use insufficient_evidence. Set complete=false and list incomplete_reasons for gaps or no applicable checks. Otherwise set complete=true and leave incomplete_reasons empty.
+For each failed check provide a finding with the same check name and location exactly path:line from its refs. Explain the reachable scenario, impact, evidence, origin and scope_reason. Include a regression check in suggested_fix. Use major for material failures and minor for limited impact. Return empty findings if none fail. ` + referenceRules
+const reviewPlan = "Review the plan against requirements and existing code. Do not flag pending implementation."
+const reviewCode = "Review the code. Compare the diff and check results with the task, plan and base behavior."
+const judgePrompt = `Return one decision per finding_id. Pair confirmed with major and minor with minor. Explain counterargument and evidence. Cite contrary evidence for disproved and a base/ reference for preexisting_unrelated. Use reproduced only for a controller-confirmed failing assertion on head for this finding. ` + referenceRules + "\nFindings and probes:\n"
+
+func roleInstructions(role string) string {
+	if role == "author" {
+		return "Edit only the assigned work tree. The controller commits changes and runs required checks. Report unavailable checks in summary. Reserve blockers for decisions that require user input."
+	}
+	return "Read only. Inspect head/ (candidate), base/ (original) and artifacts/ (task, plan, diff). Use only read, search and list operations. With a Codex shell use only read-only cat, sed, rg or ls. Do not edit, build, run tests or cause side effects."
+}
 
 func reviewPrompt(role, target string, plan bool) string {
 	stage := reviewCode
 	if plan {
 		stage = reviewPlan
 	}
-	return fmt.Sprintf("%s Target version %s.\nКатегории %v.\n%s", stage, target, review.Categories[role], reviewEvidence)
+	return fmt.Sprintf("%s Target version %s.\nCategories %v.\n%s", stage, target, review.Categories[role], reviewEvidence)
 }
 func reviewTarget(r contract.Run, plan bool) string {
-	parts := []string{r.InputVersion, r.PlanVersion, r.BaseSHA, r.CandidateSHA, contract.Digest(r.Profile.Models), "review-v3", judgePrompt}
+	parts := []string{r.InputVersion, r.PlanVersion, r.BaseSHA, r.CandidateSHA, contract.Digest(r.Profile.Models), "review-v4", judgePrompt}
 	if !plan {
 		parts = append(parts, r.Gates["checks"].Target)
 	}
@@ -36,7 +45,7 @@ func reviewTarget(r contract.Run, plan bool) string {
 }
 
 type jobPolicy struct {
-	signals  string
+	signals  review.Signals
 	validate func([]byte) error
 }
 

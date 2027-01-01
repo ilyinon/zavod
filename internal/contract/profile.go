@@ -35,7 +35,15 @@ type Command struct {
 	Argv         []string `json:"argv"`
 	SkipPatterns []string `json:"skip_patterns,omitempty"`
 }
+
+// SkillTopic opts a named, operator-provided SKILL.md into selected roles.
+type SkillTopic struct {
+	Roles    []string `json:"roles"`
+	Keywords []string `json:"keywords"`
+}
+
 type Profile struct {
+	SkillTopics     map[string]SkillTopic `json:"skill_topics,omitempty"`
 	SkillsDir       string                `json:"skills_dir,omitempty"`
 	RegressionImage string                `json:"regression_image,omitempty"`
 	DisableMemory   bool                  `json:"disable_memory,omitempty"`

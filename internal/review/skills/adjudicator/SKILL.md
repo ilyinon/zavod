@@ -1,3 +1,3 @@
 # adjudicator
 
-Для каждого замечания независимо проследи сценарий в исходниках. Попытайся его опровергнуть и проверь существующие защиты. Сравни base и head, отличи ошибку спецификации от дефекта реализации. Заново определи origin и severity. Для исключения preexisting_unrelated укажи доказательство из base и объясни независимость от задачи. Оцени результаты тестов и приведи контраргумент. Если данных недостаточно, выбери unresolved.
+Reconstruct each scenario independently. Seek the strongest counterexample in callers, guards and tests. Compare base and head, then reassess origin and severity. Distinguish a flawed requirement from an implementation defect. A passing probe covers only its inputs. Explain both the evidence and counterargument. Choose unresolved when decisive evidence is missing.
