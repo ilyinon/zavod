@@ -49,6 +49,8 @@ func Open(dir string) (*Store, error) {
 	_, err = db.Exec(`
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS runs_status ON runs(json_extract(CAST(data AS TEXT), '$.status'));
+CREATE TABLE IF NOT EXISTS jira_outbox(id INTEGER PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(id),kind TEXT NOT NULL,ref TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,posted INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0,detail TEXT NOT NULL DEFAULT '',UNIQUE(run_id,kind,ref));
+CREATE INDEX IF NOT EXISTS jira_due ON jira_outbox(state,next_at);
 CREATE TABLE IF NOT EXISTS issue_claims(source_id TEXT NOT NULL,issue_id TEXT NOT NULL,generation INTEGER NOT NULL,run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),day TEXT NOT NULL,PRIMARY KEY(source_id,issue_id,generation));
 CREATE INDEX IF NOT EXISTS issue_claims_day ON issue_claims(day);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), logical_key TEXT NOT NULL, data BLOB NOT NULL, UNIQUE(run_id,logical_key));
@@ -125,6 +127,9 @@ func writeRun(ctx context.Context, tx *sql.Tx, r *contract.Run, kind string) err
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO runs(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", r.ID, data)
 	if err != nil {
+		return err
+	}
+	if err := enqueueJira(ctx, tx, *r); err != nil {
 		return err
 	}
 	return event(ctx, tx, r.ID, r.Revision, kind, r)

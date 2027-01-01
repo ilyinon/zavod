@@ -57,7 +57,21 @@ func (c Client) discover(ctx context.Context, text string, ids []string, limit i
 			}
 			q := url.Values{"spaceKey": {space}, "title": {strings.ReplaceAll(title, "+", " ")}, "type": {"page"}, "limit": {"2"}}
 			var result struct{ Results []struct{ ID string } }
-			if err = c.get(ctx, "/rest/api/content?"+q.Encode(), &result); err != nil {
+			endpoint := "/rest/api/content"
+			if c.Endpoint.Edition == "cloud" {
+				var spaces struct{ Results []struct{ ID string } }
+				if err = c.get(ctx, "/api/v2/spaces?keys="+url.QueryEscape(space)+"&limit=2", &spaces); err != nil {
+					return nil, err
+				}
+				if len(spaces.Results) != 1 || !validPage.MatchString(spaces.Results[0].ID) {
+					return nil, fmt.Errorf("Confluence space not uniquely resolved")
+				}
+				endpoint = "/api/v2/pages"
+				q.Del("spaceKey")
+				q.Del("type")
+				q.Set("space-id", spaces.Results[0].ID)
+			}
+			if err = c.get(ctx, endpoint+"?"+q.Encode(), &result); err != nil {
 				return nil, err
 			}
 			if len(result.Results) != 1 {

@@ -76,8 +76,11 @@ func (c Client) request(ctx context.Context, path string, payload any, out any) 
 		wait, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
 		return &Throttled{time.Duration(min(86400, max(1, wait))) * time.Second}
 	}
+	if out == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("source HTTP %d", resp.StatusCode)
+		return HTTPError(resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
 	if err != nil {
@@ -160,7 +163,7 @@ func Load(ctx context.Context, s contract.Sources, key string) ([]contract.Docum
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
-	if s.Related || s.Comments || s.Discover || len(s.AcceptanceFields) > 0 {
+	if s.Writeback || s.Related || s.Comments || s.Discover || len(s.AcceptanceFields) > 0 {
 		return loadContext(ctx, s, nil, key)
 	}
 	var pages PageSource

@@ -89,9 +89,10 @@ func root() *cobra.Command {
 	serve := &cobra.Command{Use: "serve", Short: "Запустить контроллер"}
 	listen := serve.Flags().String("listen", "127.0.0.1:8787", "Loopback адрес HTTP")
 	maxRuns := serve.Flags().Int("max-runs", 2, "Лимит активных запусков")
+	writes := serve.Flags().String("jira-writes", "", "Trusted Jira write routes JSON")
 	scheduler := serve.Flags().String("scheduler", "", "Trusted JQL intake configuration file")
 	serve.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
-		return serveController(cmd.Context(), c.dir, *listen, *maxRuns, *scheduler)
+		return serveController(cmd.Context(), c.dir, *listen, *maxRuns, *scheduler, *writes)
 	})
 	root.AddCommand(serve)
 	evaluation := &cobra.Command{Use: "eval", Args: cobra.NoArgs, Short: "Проверить ревью на фиксированных изменениях Go"}
@@ -200,6 +201,11 @@ func root() *cobra.Command {
 		return c.call(cmd.Context(), "GET", "/runs/"+args[0]+"/metrics", nil)
 	})
 	runs.AddCommand(metrics)
+	outbox := &cobra.Command{Use: "jira-outbox RUN_ID", Args: cobra.ExactArgs(1), Short: "Состояние записи в Jira"}
+	outbox.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+		return c.call(cmd.Context(), "GET", "/runs/"+args[0]+"/jira-outbox", nil)
+	})
+	runs.AddCommand(outbox)
 	memory := &cobra.Command{Use: "memory RUN_ID", Args: cobra.ExactArgs(1), Short: "Память проекта для задачи"}
 	memory.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
 		return c.call(cmd.Context(), "GET", "/runs/"+args[0]+"/memory", nil)
@@ -600,7 +606,7 @@ func readIntake(path string) (*control.Intake, error) {
 	}
 	return &i, i.Validate()
 }
-func serveController(parent context.Context, dir, listen string, maxRuns int, scheduler string) error {
+func serveController(parent context.Context, dir, listen string, maxRuns int, scheduler, writes string) error {
 	if maxRuns < 1 {
 		return fmt.Errorf("max-runs должен быть положительным")
 	}
@@ -653,11 +659,8 @@ func serveController(parent context.Context, dir, listen string, maxRuns int, sc
 	}
 	service := control.New(ctx, database)
 	service.MaxRuns = maxRuns
-	if scheduler != "" {
-		service.Intake, err = readIntake(scheduler)
-		if err != nil {
-			return err
-		}
+	if err := configureIntegrations(service, scheduler, writes); err != nil {
+		return err
 	}
 	loopDone := make(chan struct{})
 	go func() { defer close(loopDone); service.Loop() }()
@@ -683,4 +686,31 @@ func serveController(parent context.Context, dir, listen string, maxRuns int, sc
 		return nil
 	}
 	return err
+}
+func configureIntegrations(service *control.Service, scheduler, writes string) error {
+	var err error
+	if writes != "" {
+		data, err := os.ReadFile(writes)
+		if err != nil {
+			return err
+		}
+		if err = contract.Decode(data, &service.Writers); err != nil {
+			return err
+		}
+		if len(service.Writers) == 0 {
+			return fmt.Errorf("empty write route list")
+		}
+		for _, w := range service.Writers {
+			if err = w.Validate(); err != nil {
+				return err
+			}
+		}
+	}
+	if scheduler != "" {
+		service.Intake, err = readIntake(scheduler)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

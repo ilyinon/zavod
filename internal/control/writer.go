@@ -1,0 +1,152 @@
+package control
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"strconv"
+	"time"
+
+	"reviewloop/internal/contract"
+	"reviewloop/internal/source"
+	"reviewloop/internal/store"
+)
+
+func (s *Service) jiraWorker() {
+	for s.ctx.Err() == nil {
+		e, err := s.Store.NextJira(s.ctx)
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) && s.ctx.Err() == nil {
+				log.Printf("Jira outbox unavailable (%T)", err)
+			}
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+				continue
+			}
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, 75*time.Second)
+		err = s.writeJira(ctx, e)
+		cancel()
+		if err != nil && s.ctx.Err() == nil {
+			log.Printf("Jira outbox %d persistence error (%T)", e.ID, err)
+		}
+	}
+}
+
+func currentEffect(r contract.Run, e store.JiraEvent) bool {
+	if r.Status == "cancelled" || !r.Publish {
+		return false
+	}
+	switch e.Kind {
+	case "progress":
+		return r.Status != "already_fixed"
+	case "clarify":
+		return r.InputVersion == e.Ref && r.Status == "attention_required" && r.Stop != nil && r.Stop.Category == "clarification_required"
+	case "link":
+		return r.Publication != nil && strconv.Itoa(r.Publication.MRIID) == e.Ref
+	case "review", "done":
+		return r.Status == "delivered" && r.Publication != nil && r.Publication.Ready && r.CandidateSHA == e.Ref && r.Publication.CandidateSHA == e.Ref && r.Gates["publication"].SHA == e.Ref
+	}
+	return false
+}
+
+func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
+	r, err := s.Store.Get(ctx, e.RunID)
+	if err != nil {
+		return err
+	}
+	finish := func(state, detail string, wait time.Duration) error {
+		return s.Store.FinishJira(ctx, e, state, detail, wait)
+	}
+	if !currentEffect(r, e) {
+		return finish("skipped", "superseded", 0)
+	}
+	var w source.WriteRoute
+	for _, v := range s.Writers {
+		if contract.Digest(v) == r.JiraRoute && v.Matches(r) {
+			w = v
+			break
+		}
+	}
+	if w.Project == "" {
+		return finish("pending", "awaiting original route", time.Minute)
+	}
+	if !map[string]bool{"progress": w.Progress != nil, "review": w.Review != nil, "done": w.Done != nil, "link": w.Link, "clarify": w.Clarify}[e.Kind] {
+		return finish("skipped", "disabled", 0)
+	}
+	retry := func(cause error) error {
+		e.Attempts++
+		var status source.HTTPError
+		if errors.As(cause, &status) && status >= 400 && status < 500 && status != 408 {
+			return finish("attention", fmt.Sprintf("Jira HTTP %d", status), 0)
+		}
+		if e.Attempts >= 8 {
+			return finish("attention", "verify remote state before manual recovery", 0)
+		}
+		delay := time.Second << min(e.Attempts, 8)
+		var throttle *source.Throttled
+		if errors.As(cause, &throttle) {
+			delay = max(delay, throttle.Wait)
+		}
+		return finish("pending", fmt.Sprintf("retry after %T", cause), delay)
+	}
+	if e.Kind == "done" || e.Kind == "review" {
+		state, err := s.Engine.Publication.CheckMerge(ctx, r)
+		if err != nil {
+			return retry(err)
+		}
+		if state == "closed" {
+			return finish("skipped", "closed without merge", 0)
+		}
+		if state != "merged" && state != "opened" {
+			return retry(errors.New("unknown MR state"))
+		}
+		if e.Kind == "done" && state != "merged" {
+			return finish("pending", "awaiting merge", time.Minute)
+		}
+	}
+	c := source.Client{Endpoint: w.Jira}
+	m, err := c.Pending(ctx, r, w, e.Kind)
+	if err != nil {
+		return retry(err)
+	}
+	if m.Path == "" {
+		return finish("confirmed", "read back", 0)
+	}
+	// POST may have succeeded just before a crash. Never replay comments or
+	// workflow transitions blindly. Remote links have a stable globalId.
+	if e.Posted && e.Kind != "link" {
+		return retry(errors.New("awaiting write confirmation"))
+	}
+	fresh, err := s.Store.Get(ctx, e.RunID)
+	if err != nil {
+		return err
+	}
+	if !currentEffect(fresh, e) {
+		return finish("skipped", "superseded", 0)
+	}
+	if err = s.Store.PostingJira(ctx, e, true); err != nil {
+		return err
+	}
+	if err = c.Apply(ctx, m); err != nil {
+		var throttle *source.Throttled
+		if errors.As(err, &throttle) {
+			if resetErr := s.Store.PostingJira(ctx, e, false); resetErr != nil {
+				return resetErr
+			}
+		}
+		return retry(err)
+	}
+	m, err = c.Pending(ctx, r, w, e.Kind)
+	if err != nil {
+		return retry(err)
+	}
+	if m.Path != "" {
+		return retry(errors.New("awaiting readback"))
+	}
+	return finish("confirmed", "read back", 0)
+}
