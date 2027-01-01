@@ -40,7 +40,7 @@ Default commands mode requires the explicit SHA command. Suggest mode records fe
 
 Inline notes require the current head. An ordinary unpositioned request must have been created since the first verified delivery of the current head, otherwise it is advisory. Resolved threads, bot notes, stale positions and acknowledgements are ignored. New actionable notes are batched after the quiet period (trusted default 120 seconds). Each authorized note version is recorded once. Trusted mode defaults to four repair rounds. Further requests become suggestions. Use a new explicit command to clarify an ambiguous note.
 
-Read-only refresh preserves the delivery timestamp. Actionable notes stay pending through implementation, independent review and CI. An unchanged tree relative to the requested head requires clarification. Successful delivery clears the local pending flag without resolving GitLab threads.
+Read-only refresh preserves the delivery timestamp. Actionable notes stay pending through implementation, independent review and CI. An unchanged tree relative to the requested head requires clarification. The adjudicator must record a decision with current source or diff references for each request version. An unmet request remains blocking even in standard mode. Ambiguous requests require clarification. Only verified delivery clears local pending flags. GitLab threads remain open.
 
 Suggestions are recorded in groups of 16. Before a repair changes the source SHA, the controller collects up to 128 notes from one snapshot. Larger discussions first drain in groups of 16 for manual review. Individual comments above 8 KiB and requests exceeding the 128 KiB repair text budget require manual review.
 

@@ -22,7 +22,7 @@ import (
 )
 
 func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
-	for _, tc := range []string{"missing_job", "closed", "deleted", "stale_list", "open", "stale_source", "stale_before", "noop", "draft_rejected", "replaced_ci", "missing_after_put"} {
+	for _, tc := range []string{"missing_job", "closed", "deleted", "stale_list", "open", "stale_source", "stale_before", "noop", "draft_rejected", "replaced_ci", "missing_after_put", "partial_response"} {
 		t.Run(tc, func(t *testing.T) { testRepublish(t, tc) })
 	}
 }
@@ -148,7 +148,7 @@ func testRepublish(t *testing.T, tc string) {
 			if repairing && tc == "stale_list" {
 				mr.State = "closed"
 			}
-			if repairing && tc == "open" {
+			if repairing && (tc == "open" || tc == "partial_response") {
 				sha, e := workspace.Git(ctx, remote, "rev-parse", "refs/heads/"+mr.Source)
 				if e != nil {
 					t.Error(e)
@@ -165,7 +165,11 @@ func testRepublish(t *testing.T, tc string) {
 				requestText = "/zavod fix " + mr.SHA + " " + requestText
 				repairing = true
 			}
-			_ = json.NewEncoder(w).Encode([]any{map[string]any{"id": "abc", "notes": []any{map[string]any{"id": 1, "author": map[string]int{"id": 17}, "body": requestText}}}})
+			notes := []any{map[string]any{"id": 1, "author": map[string]int{"id": 17}, "body": requestText}}
+			if tc == "partial_response" {
+				notes = append(notes, map[string]any{"id": 2, "author": map[string]int{"id": 17}, "body": "/zavod fix " + mr.SHA + " add missing.txt"})
+			}
+			_ = json.NewEncoder(w).Encode([]any{map[string]any{"id": "abc", "notes": notes}})
 		case path == "/projects/42/merge_requests/11/pipelines":
 			_ = json.NewEncoder(w).Encode([]publication.Pipeline{{ID: pipelineID, SHA: mr.SHA, Ref: mr.Source, Status: currentCI, Source: "push"}})
 		case path == pipelinePath:
@@ -299,6 +303,10 @@ func testRepublish(t *testing.T, tc string) {
 	}
 	sha, e := workspace.Git(ctx, remote, "rev-parse", "--verify", "refs/heads/"+after.Branch)
 	switch tc {
+	case "partial_response":
+		if e != nil || sha != delivered.CandidateSHA || after.Stop == nil || after.Stop.Category != "clarification_required" || after.Publication.Ready || len(after.Notes) != 2 || !after.Notes[1].Pending || after.Gates["publication"].SHA != "" {
+			t.Fatalf("partial repair accepted: sha=%s stop=%+v notes=%+v", sha, after.Stop, after.Notes)
+		}
 	case "closed", "deleted":
 		if e == nil || after.Stop.Category != "evidence_stale" {
 			t.Fatalf("deleted branch recreated: %s stop=%+v", sha, after.Stop)
@@ -314,6 +322,13 @@ func testRepublish(t *testing.T, tc string) {
 	case "open":
 		mu.Lock()
 		defer mu.Unlock()
+		if len(after.Notes) != 1 {
+			t.Fatal(after.Notes)
+		}
+		decision := after.Ledger["mr-note-1-"+after.Notes[0].Hash]
+		if decision.LastTarget != after.CandidateSHA || decision.Status != "verified_fixed" || decision.Evidence == "" {
+			t.Fatalf("missing MR verification: %+v", decision)
+		}
 		if exposed || after.Publication.PipelineID != 26 || len(after.Notes) != 1 || after.Notes[0].Pending {
 			t.Fatalf("unverified repair: exposed=%v notes=%+v", exposed, after.Notes)
 		}

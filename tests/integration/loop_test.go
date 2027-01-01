@@ -192,7 +192,13 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 			verdict = "disproved"
 		}
 		decisions := []any{}
-		for _, match := range regexp.MustCompile(`"id":"([a-f0-9]+)"`).FindAllStringSubmatch(string(prompt), -1) {
+		for _, match := range regexp.MustCompile(`"id":"((?:mr-note-[0-9]+-)?[a-f0-9]+)"`).FindAllStringSubmatch(string(prompt), -1) {
+			verdict := verdict
+			if strings.HasPrefix(match[1], "mr-note-2-") {
+				if _, e := os.Stat(filepath.Join(root, "head", "missing.txt")); os.IsNotExist(e) {
+					verdict = "unresolved"
+				}
+			}
 			severity := "major"
 			if verdict == "minor" {
 				severity = "minor"
