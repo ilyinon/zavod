@@ -126,6 +126,9 @@ func (e *Engine) refreshDocuments(ctx context.Context, r contract.Run, docs []co
 		return false, err
 	}
 	return true, e.update(ctx, r, func(cur *contract.Run) error {
+		if err := cur.Profile.BindAcceptance(docs[0]); err != nil {
+			return err
+		}
 		cur.Documents = meta
 		cur.Task = body
 		cur.InputArtifacts = ids
