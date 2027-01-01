@@ -6,6 +6,8 @@
 
 [Настройка проверок Go, синхронизации и оценки полного цикла](docs/verified-loop.md).
 
+[Интеграции с Jira, Confluence и GitLab](docs/integrations.md)
+
 ## Сборка
 
 Для сборки нужны Make, Go 1.26, Node.js 22.12+, pnpm 12.3.4 и Git. Для подключения `codex` нужен установленный Codex CLI с флагами `--ephemeral`, `--ignore-user-config`, `--output-schema` и `--output-last-message`.

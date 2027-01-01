@@ -67,10 +67,23 @@ func (s *Service) Prepare(ctx context.Context, input contract.CreateRun) (contra
 	}
 	r = contract.Run{ID: contract.ID(), Key: input.Key, Repo: repo, BaseSHA: sha, CandidateSHA: sha, Task: input.Task, Bugfix: input.Bugfix, Profile: input.Profile, ReviewMode: input.ReviewMode, Phase: "prepare", Status: "queued", Publish: input.Publish, CreatedAt: contract.Now(), Gates: map[string]contract.Gate{}, Budgets: map[string]contract.Budget{}, Findings: []contract.Finding{}, Decisions: []contract.Decision{}, Resources: []string{}, InputArtifacts: []string{}}
 	if len(input.Documents) > 0 {
-		if r.Profile.Sources == nil || len(input.Documents) != len(r.Profile.Sources.Pages)+1 || input.Documents[0].Body != input.Task {
+		if r.Profile.Sources == nil || len(input.Documents) < 1+len(r.Profile.Sources.Pages) || len(input.Documents) > 17 || !r.Profile.Sources.Discover && len(input.Documents) != 1+len(r.Profile.Sources.Pages) || input.Documents[0].Body != input.Task {
 			return r, nil, contract.Fail("invalid_input", "invalid issue selection")
 		}
+		if len(r.Profile.Sources.AcceptanceFields) > 0 && slices.ContainsFunc(r.Profile.Criteria, func(c contract.Criterion) bool { return strings.HasPrefix(c.ID, "jira:") }) {
+			return r, nil, contract.Fail("invalid_input", "jira: is reserved for imported criteria")
+		}
+		if err := r.Profile.BindAcceptance(input.Documents[0]); err != nil {
+			return r, nil, contract.Fail("invalid_input", err.Error())
+		}
+		total := 0
+		urls := map[string]bool{}
 		for _, doc := range input.Documents {
+			total += len(doc.Body)
+			if total > 1<<20 || urls[doc.URL] || doc.URL == "" {
+				return r, nil, contract.Fail("invalid_input", "duplicate or excessive input")
+			}
+			urls[doc.URL] = true
 			if doc.Hash != contract.Hash([]byte(doc.Body)) || doc.ID == "" || doc.Updated == "" || len(doc.Body) > 1<<20 {
 				return r, nil, contract.Fail("invalid_input", "invalid document")
 			}

@@ -15,17 +15,24 @@ type Endpoint struct {
 	EmailEnv string `json:"email_env,omitempty"`
 }
 type Sources struct {
-	Jira       Endpoint  `json:"jira"`
-	Confluence *Endpoint `json:"confluence,omitempty"`
-	Pages      []string  `json:"page_ids,omitempty"`
+	Comments         bool              `json:"comments,omitempty"`
+	MaxComments      int               `json:"max_comments,omitempty"`
+	Discover         bool              `json:"discover_confluence,omitempty"`
+	MaxPages         int               `json:"max_pages,omitempty"`
+	AcceptanceFields []string          `json:"acceptance_fields,omitempty"`
+	AcceptanceChecks map[string]string `json:"acceptance_checks,omitempty"`
+	Jira             Endpoint          `json:"jira"`
+	Confluence       *Endpoint         `json:"confluence,omitempty"`
+	Pages            []string          `json:"page_ids,omitempty"`
 }
 type Document struct {
-	ID      string `json:"id"`
-	URL     string `json:"url"`
-	Version int    `json:"version,omitempty"`
-	Updated string `json:"updated"`
-	Hash    string `json:"sha256"`
-	Body    string `json:"body,omitempty"`
+	Acceptance map[string]string `json:"acceptance,omitempty"`
+	ID         string            `json:"id"`
+	URL        string            `json:"url"`
+	Version    int               `json:"version,omitempty"`
+	Updated    string            `json:"updated"`
+	Hash       string            `json:"sha256"`
+	Body       string            `json:"body,omitempty"`
 }
 type Criterion struct {
 	ID       string `json:"id"`
@@ -45,9 +52,51 @@ type Note struct {
 	Text       string `json:"text"`
 }
 
+var customField = regexp.MustCompile("^customfield_[0-9]+$")
+
+// Imported fields cannot nominate commands. Only the local profile can.
+func (p *Profile) BindAcceptance(doc Document) error {
+	if p.Sources == nil {
+		return nil
+	}
+	s := p.Sources
+	var criteria []Criterion
+	for _, c := range p.Criteria {
+		if !strings.HasPrefix(c.ID, "jira:") {
+			criteria = append(criteria, c)
+		}
+	}
+	if len(s.AcceptanceFields) == 0 {
+		return nil
+	}
+	for _, field := range s.AcceptanceFields {
+		text := strings.TrimSpace(doc.Acceptance[field])
+		if text == "" {
+			return fmt.Errorf("missing required Jira field %s", field)
+		}
+		check := s.AcceptanceChecks[field]
+		criteria = append(criteria, Criterion{ID: "jira:" + field, Source: doc.URL + "#" + field, Expected: text, Check: check, Manual: check == ""})
+	}
+	p.Criteria = criteria
+	return p.validateAutonomy()
+}
+
 var pageNumber = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
 
 func (s Sources) Validate() error {
+	if s.MaxComments < 0 || s.MaxComments > 200 || s.MaxPages < 0 || s.MaxPages > 16 || s.Discover && s.Confluence == nil || s.MaxPages > 0 && len(s.Pages) > s.MaxPages || len(s.AcceptanceFields) > 16 {
+		return fmt.Errorf("invalid import limits or Confluence endpoint")
+	}
+	for i, id := range s.AcceptanceFields {
+		if !customField.MatchString(id) || slices.Contains(s.AcceptanceFields[:i], id) {
+			return fmt.Errorf("invalid acceptance field %q", id)
+		}
+	}
+	for field, check := range s.AcceptanceChecks {
+		if !slices.Contains(s.AcceptanceFields, field) || check == "" {
+			return fmt.Errorf("unknown acceptance mapping %q", field)
+		}
+	}
 	endpoints := []Endpoint{s.Jira}
 	if s.Confluence != nil {
 		endpoints = append(endpoints, *s.Confluence)
@@ -69,6 +118,11 @@ func (s Sources) Validate() error {
 }
 func (p Profile) validateAutonomy() error {
 	if p.Sources != nil {
+		for _, check := range p.Sources.AcceptanceChecks {
+			if !slices.ContainsFunc(p.Checks.Required, func(c Command) bool { return c.ID == check && c.When == "" }) {
+				return fmt.Errorf("unknown or conditional acceptance check %q", check)
+			}
+		}
 		if err := p.Sources.Validate(); err != nil {
 			return err
 		}
