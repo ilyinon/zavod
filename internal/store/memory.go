@@ -89,7 +89,13 @@ func (s *Store) Recall(ctx context.Context, r contract.Run, query string) ([]Fac
 	for _, word := range terms.FindAllString(query, 24) {
 		words = append(words, fmt.Sprintf("%q", word))
 	}
-	if len(words) > 0 {
+	if r.Profile.MatchMemory {
+		if len(words) == 0 {
+			return out, nil
+		}
+		sqlText += "AND m.rowid IN (SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?) ORDER BY "
+		args = append(args, strings.Join(words, " OR "))
+	} else if len(words) > 0 {
 		sqlText += "ORDER BY m.rowid IN (SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?) DESC, "
 		args = append(args, strings.Join(words, " OR "))
 	} else {

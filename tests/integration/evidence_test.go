@@ -105,6 +105,14 @@ echo '{"Action":"pass","Test":"TestReviewLoopRegression"}'
 	if err != nil || len(facts) < 3 || facts[0].Kind != "operator" {
 		t.Fatalf("memory: %+v %v", facts, err)
 	}
+	matched := run
+	matched.Profile.MatchMemory = true
+	if results, err := db.Recall(ctx, matched, "nonexistentword"); err != nil || len(results) != 0 {
+		t.Fatalf("unrelated memory: %v %v", results, err)
+	}
+	if results, err := db.Recall(ctx, matched, "idempotency"); err != nil || len(results) == 0 {
+		t.Fatalf("missing matching memory: %v", err)
+	}
 	other := run
 	other.Repo = repo(t)
 	hidden, err := db.Recall(ctx, other, "idempotency")

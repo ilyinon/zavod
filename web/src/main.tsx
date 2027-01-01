@@ -49,6 +49,8 @@ const actionLabels: Record<string, string> = {
   refresh_remote: "Обновить GitLab",
   revalidate: "Повторить проверки и ревью",
   re_review: "Повторить ревью кода",
+  feedback: "Обработать замечания MR",
+  accept: "Подтвердить критерий",
 };
 const budgetLabels: Record<string, string> = {
   plan_rounds: "План",
@@ -210,7 +212,8 @@ function RunOverview({ run, onAction, onNode }: {
         <div className="run-metadata">
           <span className="branch-chip" title={run.branch}><Icon name="branch" size={14} /><code>{run.branch}</code></span>
           <code className="sha-chip" title={run.candidate_sha}>{run.candidate_sha.slice(0, 12)}</code>
-          <span>Выполнение на хосте</span>
+          <span>{run.profile.execution?.mode === "docker" ? "Проверки в Docker" : "Проверки на хосте"}</span>
+          {run.effective_route && <span>Маршрут · {run.effective_route}</span>}
           {run.allowed_actions.includes("set_review_mode") ? (
             <button className="run-control" onClick={() => onAction("set_review_mode")}>
               <Icon name="review" size={14} /> Режим ревью · {modeLabel}
@@ -815,6 +818,22 @@ function ActionForm({
           <code>{run.candidate_sha}</code>
         </p>
       )}
+      {action === "feedback" && (
+        <p>Завод прочитает обсуждения MR и запустит исправление по новым командам разрешённых ревьюеров для текущего SHA. После проверок он обновит ветку MR.</p>
+      )}
+      {action === "accept" && (
+        <>
+          <input type="hidden" name="candidate_sha" value={run.candidate_sha} />
+          <code>{run.candidate_sha}</code>
+          <label>Критерий
+            <select name="criterion" required>
+              {run.profile.criteria?.filter(c => c.manual && run.gates["accept:" + c.id]?.sha !== run.candidate_sha)
+                .map(c => <option key={c.id} value={c.id}>{c.id} · {c.expected}</option>)}
+            </select>
+          </label>
+          <label>Результат проверки<textarea name="reason" required rows={3} /></label>
+        </>
+      )}
       {action === "answer" && (
         <label>
           Уточнение
@@ -876,7 +895,7 @@ function ActionForm({
         </>
       )}
       {action === "check_changes" && (
-        <p>ReviewLoop возьмёт сохранённые изменения автора и запустит обязательные проверки на хосте. Текущий план сохранится.</p>
+        <p>ReviewLoop возьмёт сохранённые изменения автора и запустит обязательные проверки из профиля. Текущий план сохранится.</p>
       )}
       {["cancel", "resume", "check_changes"].includes(action) && (
         <label>
@@ -1249,13 +1268,21 @@ function Publication({ run }: { run: Run }) {
               {p?.pipeline_id ? `#${p.pipeline_id} · ${p.status}` : "Ожидается"}
             </td>
           </tr>
-          {p?.merge_status && <tr><td>GitLab</td><td>{p.merge_status}</td></tr>}
+          {run.profile.criteria?.map(c => (
+            <tr key={c.id}>
+              <td>{c.id} · {c.expected}</td>
+              <td>{run.gates["accept:" + c.id]?.sha === run.candidate_sha ? "Подтверждено" : c.manual ? "Нужна ручная проверка" : "Ожидается"}</td>
+            </tr>
+          ))}
+          {run.next_poll_at_ms && run.status === "queued" && <tr><td>Следующая проверка CI</td><td>{new Date(run.next_poll_at_ms).toLocaleTimeString("ru")}</td></tr>}
+          {p?.ci_outcome && <tr><td>Обязательные проверки CI</td><td>{p.ci_outcome === "passed" ? "Пройдены" : p.ci_outcome}</td></tr>}
+          {p?.merge_status && <tr><td>GitLab</td><td>{p.merge_status === "not_approved" ? "Ждёт одобрения" : p.ready && p.merge_status === "mergeable" ? "Можно сливать" : p.merge_status}</td></tr>}
           {Object.entries(p?.jobs ?? {}).map(([name, status]) => (
             <tr key={name}>
               <td>
                 <code>{name}</code>
               </td>
-              <td>{status}</td>
+              <td>{status}{p?.job_evidence?.[name] && <code> · {p.job_evidence[name].project_id}/{p.job_evidence[name].pipeline_id}/{p.job_evidence[name].job_id}</code>}</td>
             </tr>
           ))}
           <tr>

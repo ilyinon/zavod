@@ -200,6 +200,14 @@ type Probe struct {
 	Artifact  string `json:"artifact_id"`
 }
 type Run struct {
+	RecheckPlan           bool              `json:"recheck_plan,omitempty"`
+	Documents             []Document        `json:"documents,omitempty"`
+	Notes                 []Note            `json:"review_notes,omitempty"`
+	NextPoll              int64             `json:"next_poll_at_ms,omitempty"`
+	Backoff               int               `json:"ci_backoff_seconds,omitempty"`
+	CIRepairs             int               `json:"ci_repairs,omitempty"`
+	PlannerArtifact       string            `json:"planner_artifact,omitempty"`
+	Route                 string            `json:"effective_route,omitempty"`
 	Probes                []Probe           `json:"probes,omitempty"`
 	RefreshOnly           bool              `json:"refresh_only,omitempty"`
 	LastCIFailure         string            `json:"last_ci_failure,omitempty"`
@@ -250,6 +258,9 @@ func (r *Run) Actions() {
 		r.AllowedActions = []string{"cancel"}
 	case "attention_required", "interrupted", "cancelled":
 		r.AllowedActions = []string{"resume", "answer", "cancel"}
+		if r.Stop != nil && r.Stop.Category == "manual_acceptance" {
+			r.AllowedActions = []string{"accept", "answer", "cancel"}
+		}
 		if r.Stop != nil && r.Stop.Category == "budget_exhausted" {
 			r.AllowedActions = []string{"extend", "answer", "cancel"}
 		}
@@ -269,6 +280,9 @@ func (r *Run) Actions() {
 		}
 	case "delivered":
 		r.AllowedActions = []string{"refresh_remote", "revalidate", "re_review"}
+		if r.Profile.GitLab != nil && len(r.Profile.GitLab.ReviewerIDs) > 0 && r.Publication != nil && r.Publication.MRIID > 0 {
+			r.AllowedActions = append(r.AllowedActions, "feedback")
+		}
 	}
 	switch r.Status {
 	case "queued", "running", "attention_required", "interrupted":
@@ -281,6 +295,7 @@ func (r *Run) Actions() {
 }
 
 type CreateRun struct {
+	Documents   []Document `json:"documents,omitempty"`
 	OperationID string     `json:"operation_id"`
 	Key         string     `json:"key"`
 	Repo        string     `json:"repo"`
@@ -302,6 +317,8 @@ type Action struct {
 	ExpectedRevision int64  `json:"expected_revision"`
 	Action           string `json:"action"`
 	Params           struct {
+		Criterion   string            `json:"criterion,omitempty"`
+		Candidate   string            `json:"candidate_sha,omitempty"`
 		Reason      string            `json:"reason,omitempty"`
 		Text        string            `json:"text,omitempty"`
 		SourceLabel string            `json:"source_label,omitempty"`

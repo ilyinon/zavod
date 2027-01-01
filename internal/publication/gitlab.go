@@ -223,8 +223,12 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 		}
 	}
 	if p.MRIID == 0 {
+		description := r.Task
+		if len(r.Documents) > 0 {
+			description = r.Documents[0].URL
+		}
 		var mr MR
-		err = c.request(ctx, g, "POST", projectPath(g)+"/merge_requests", map[string]any{"source_branch": r.Branch, "target_branch": g.TargetBranch, "title": "Draft: " + r.Key, "description": r.Task + "\n\nVerified candidate `" + r.CandidateSHA + "`"}, &mr)
+		err = c.request(ctx, g, "POST", projectPath(g)+"/merge_requests", map[string]any{"source_branch": r.Branch, "target_branch": g.TargetBranch, "title": "Draft: " + r.Key, "description": description + "\n\nVerified candidate `" + r.CandidateSHA + "`"}, &mr)
 		if err != nil {
 			return fmt.Errorf("outcome_unknown: создание MR требует readback: %w", err)
 		}

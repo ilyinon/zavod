@@ -87,6 +87,9 @@ func fakeCodex() {
 		ref.Path = "head/implemented.txt"
 	}
 	refs := []contract.Ref{ref}
+	if strings.Contains(string(prompt), "fixture_noop") {
+		refs = append(refs, contract.Ref{Path: "artifacts/plan.md", Line: 1})
+	}
 	if ref.Path == "head/implemented.txt" && strings.Contains(string(prompt), "fixture_slow_author") {
 		refs = append(refs, contract.Ref{Path: "head/partial.txt", Line: 1})
 	}
