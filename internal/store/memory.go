@@ -1,0 +1,134 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"reviewloop/internal/contract"
+)
+
+type Fact struct {
+	Kind     string   `json:"kind"`
+	Text     string   `json:"text"`
+	Source   string   `json:"run_id"`
+	SHA      string   `json:"sha"`
+	Evidence []string `json:"evidence"`
+	Observed string   `json:"observed_at"`
+}
+
+// Do not carry facts across repositories or provider configurations.
+func scope(r contract.Run) string { return contract.Digest([]any{r.Repo, r.Profile.Connections}) }
+
+func saveFact(ctx context.Context, tx *sql.Tx, r contract.Run, f Fact) error {
+	if r.Profile.DisableMemory || r.Repo == "" {
+		return nil
+	}
+	if r.Status != "verified_local" && r.Status != "delivered" && r.Status != "already_fixed" {
+		return contract.Fail("invalid_transition", "Память требует проверенного результата")
+	}
+	if len(f.Evidence) == 0 || r.Gates["checks"].SHA != r.CandidateSHA || r.Gates["code"].SHA != r.CandidateSHA {
+		return contract.Fail("evidence_stale", "Память требует актуальных проверок и ревью")
+	}
+	f.Source = r.ID
+	f.SHA = r.CandidateSHA
+	f.Observed = contract.Now()
+	data, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	key := contract.Digest([]string{scope(r), f.Kind, f.Text})
+	if _, err = tx.ExecContext(ctx, "DELETE FROM memory_fts WHERE rowid=(SELECT rowid FROM memory WHERE key=?)", key); err != nil {
+		return err
+	}
+	var id int64
+	if err = tx.QueryRowContext(ctx, `INSERT INTO memory(key,scope,data,created) VALUES(?,?,?,?)
+ ON CONFLICT(key) DO UPDATE SET data=excluded.data,created=excluded.created RETURNING rowid`, key, scope(r), data, time.Now().Unix()).Scan(&id); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO memory_fts(rowid,body) VALUES(?,?)", id, f.Text)
+	return err
+}
+
+func (s *Store) Complete(ctx context.Context, id string, fn func(*contract.Run) error, facts []Fact) error {
+	return s.update(ctx, id, fn, func(ctx context.Context, tx *sql.Tx, r contract.Run) error {
+		for _, f := range facts {
+			if f.Kind == "failure" && r.Status == "delivered" {
+				f.Evidence = append(f.Evidence, r.Gates["publication"].Artifacts...)
+			}
+			if err := saveFact(ctx, tx, r, f); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) Remember(ctx context.Context, tx *sql.Tx, r contract.Run, text string) error {
+	text = strings.TrimSpace(text)
+	if r.Profile.DisableMemory || len(text) < 8 || len(text) > 1024 {
+		return contract.Fail("invalid_input", "Память выключена или длина записи вне 8–1024 байт")
+	}
+	return saveFact(ctx, tx, r, Fact{Kind: "operator", Text: text, Evidence: r.Gates["code"].Artifacts})
+}
+
+var terms = regexp.MustCompile(`[\pL\pN_]{3,48}`)
+
+func (s *Store) Recall(ctx context.Context, r contract.Run, query string) ([]Fact, error) {
+	out := []Fact{}
+	if r.Profile.DisableMemory {
+		return out, nil
+	}
+	args := []any{scope(r), time.Now().AddDate(0, 0, -90).Unix()}
+	sqlText := "SELECT m.data FROM memory m WHERE m.scope=? AND m.created>=? "
+	var words []string
+	for _, word := range terms.FindAllString(query, 24) {
+		words = append(words, fmt.Sprintf("%q", word))
+	}
+	if len(words) > 0 {
+		sqlText += "ORDER BY m.rowid IN (SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?) DESC, "
+		args = append(args, strings.Join(words, " OR "))
+	} else {
+		sqlText += "ORDER BY "
+	}
+	sqlText += "m.created DESC,m.rowid DESC LIMIT 8"
+	rows, err := s.DB.QueryContext(ctx, sqlText, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		var f Fact
+		if err = rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(raw, &f); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	// The DB has a single connection. Exhaust the cursor before reading evidence.
+	valid := out[:0]
+	for _, f := range out {
+		ok := len(f.Evidence) > 0
+		for _, id := range f.Evidence {
+			a, _, e := s.Artifact(ctx, id)
+			if e != nil || a.RunID != f.Source {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			valid = append(valid, f)
+		}
+	}
+	return valid, ctx.Err()
+}

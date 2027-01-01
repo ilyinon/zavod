@@ -60,6 +60,9 @@ CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL, at TEXT NOT NULL, data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS events_scope ON events(scope,sequence);
 CREATE TABLE IF NOT EXISTS publication_operations(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS memory(key TEXT UNIQUE,scope TEXT NOT NULL,data BLOB NOT NULL,created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS memory_scope ON memory(scope,created);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(body);
 CREATE TABLE IF NOT EXISTS connection_health(id TEXT PRIMARY KEY, data BLOB NOT NULL);
 PRAGMA user_version=1;`)
 	if err != nil {
@@ -247,6 +250,10 @@ func (s *Store) Apply(ctx context.Context, id string, action contract.Action, fn
 		return contract.Receipt{}, err
 	}
 	result := contract.Receipt{OperationID: action.OperationID, Accepted: true, RunID: id, Revision: r.Revision, Run: &r}
+	// Preserve the digest for retries, but keep the note out of events and receipts.
+	if action.Action == "remember" {
+		action.Params.Text = ""
+	}
 	result.Action = &action
 	if err = event(ctx, tx, id, r.Revision, "control.recorded", action); err != nil {
 		return result, err

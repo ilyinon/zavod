@@ -24,6 +24,7 @@ import (
 	"reviewloop/internal/contract"
 	"reviewloop/internal/control"
 	"reviewloop/internal/dashboard"
+	"reviewloop/internal/evals"
 	"reviewloop/internal/process"
 	"reviewloop/internal/provider"
 	"reviewloop/internal/store"
@@ -91,6 +92,41 @@ func root() *cobra.Command {
 		return serveController(cmd.Context(), c.dir, *listen, *maxRuns)
 	})
 	root.AddCommand(serve)
+	evaluation := &cobra.Command{Use: "eval", Args: cobra.NoArgs, Short: "Проверить ревью на фиксированных изменениях Go"}
+	evalProfile := evaluation.Flags().String("profile", "", "Профиль для запуска моделей")
+	filter := evaluation.Flags().String("case", "", "Один случай из --list")
+	repeat := evaluation.Flags().Int("repeat", 1, "Повторов")
+	listCases := evaluation.Flags().Bool("list", false, "Показать случаи без вызова моделей")
+	self := evaluation.Flags().Bool("self-test", false, "Проверить эталоны локально без моделей")
+	evaluation.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+		if *listCases {
+			return c.print(evals.Cases())
+		}
+		if *self {
+			if err := evals.SelfTest(cmd.Context()); err != nil {
+				return err
+			}
+			return c.print(map[string]int{"verified_cases": len(evals.Cases())})
+		}
+		if *evalProfile == "" {
+			return fmt.Errorf("для вызова моделей нужен --profile, офлайн доступны --list и --self-test")
+		}
+		p, err := readProfile(*evalProfile)
+		if err != nil {
+			return err
+		}
+		score, err := evals.Run(cmd.Context(), p, *filter, *repeat)
+		if err != nil {
+			if len(score.Trials) > 0 {
+				if printErr := c.print(score); printErr != nil {
+					return printErr
+				}
+			}
+			return err
+		}
+		return c.print(score)
+	})
+	root.AddCommand(evaluation)
 	runs := &cobra.Command{Use: "run"}
 	root.AddCommand(runs)
 	start := &cobra.Command{Use: "start", Short: "Создать запуск"}
@@ -122,6 +158,11 @@ func root() *cobra.Command {
 		return c.call(cmd.Context(), "GET", "/runs/"+args[0]+"/metrics", nil)
 	})
 	runs.AddCommand(metrics)
+	memory := &cobra.Command{Use: "memory RUN_ID", Args: cobra.ExactArgs(1), Short: "Память проекта для задачи"}
+	memory.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+		return c.call(cmd.Context(), "GET", "/runs/"+args[0]+"/memory", nil)
+	})
+	runs.AddCommand(memory)
 	for _, name := range []string{"status", "list"} {
 		name := name
 		command := &cobra.Command{Use: name + map[string]string{"status": " RUN_ID"}[name], Args: cobra.NoArgs}
@@ -137,7 +178,7 @@ func root() *cobra.Command {
 		})
 		runs.AddCommand(command)
 	}
-	for _, name := range []string{"resume", "cancel", "answer", "approve-plan", "check-changes", "set-review-mode", "extend", "publish", "refresh", "revalidate", "re-review"} {
+	for _, name := range []string{"resume", "cancel", "answer", "approve-plan", "check-changes", "set-review-mode", "extend", "publish", "refresh", "revalidate", "re-review", "remember"} {
 		name := name
 		command := &cobra.Command{Use: name + " RUN_ID", Args: cobra.ExactArgs(1)}
 		reason := command.Flags().String("reason", "", "Причина действия")
@@ -169,7 +210,7 @@ func root() *cobra.Command {
 			action.Params.Add = *add
 			action.Params.JobID = *jobID
 			action.Params.ReviewMode = contract.ReviewMode(mode)
-			if name == "answer" {
+			if name == "answer" || name == "remember" {
 				data, err := os.ReadFile(*file)
 				if err != nil {
 					return err

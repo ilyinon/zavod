@@ -18,6 +18,7 @@ import (
 	"reviewloop/internal/control"
 	"reviewloop/internal/process"
 	"reviewloop/internal/provider"
+	"reviewloop/internal/review"
 	"reviewloop/internal/store"
 	"reviewloop/internal/workspace"
 )
@@ -81,10 +82,42 @@ func fakeCodex() {
 		}
 	}
 	var result any
+	ref := contract.Ref{Path: "artifacts/plan.md", Line: 1}
+	if strings.Contains(string(prompt), "Проверь код.") || role == "adjudicator" {
+		ref.Path = "head/implemented.txt"
+	}
+	refs := []contract.Ref{ref}
+	if ref.Path == "head/implemented.txt" && strings.Contains(string(prompt), "fixture_slow_author") {
+		refs = append(refs, contract.Ref{Path: "head/partial.txt", Line: 1})
+	}
+	probeCase := strings.Contains(string(prompt), "fixture_go_probe")
+	sample, _ := os.ReadFile(filepath.Join(root, "head", "sample.go"))
+	badReplay := strings.Contains(string(sample), "return active\n")
+	if len(sample) > 0 && ref.Path == "head/implemented.txt" {
+		if probeCase {
+			refs = append(refs, contract.Ref{Path: "head/sample.go", Line: 2, Symbol: "Value"})
+		} else {
+			function := strings.Split(strings.Split(string(sample), "func ")[1], "(")[0]
+			refs = []contract.Ref{{Path: "head/sample.go", Line: 3, Symbol: function}, {Path: "head/sample.go", Line: 4}}
+		}
+	}
 	switch role {
+	case "test_generator":
+		result = map[string]any{"applicable": true, "reason": "function returns the wrong constant", "source": `package sample
+import "testing"
+func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EXPECTED bad value")}}`}
 	case "planner":
 		result = map[string]any{"plan_markdown": "Добавить implemented.txt и проверить его содержимое.", "blockers": []string{}}
 	case "author":
+		if probeCase {
+			src := "package sample\nfunc Value()int{return 0}\n"
+			if strings.Contains(string(prompt), "fixture finding") {
+				src = strings.ReplaceAll(src, "return 0", "return 1")
+			}
+			if err = os.WriteFile(filepath.Join(root, "sample.go"), []byte(src), 0600); err != nil {
+				panic(err)
+			}
+		}
 		if strings.Contains(string(prompt), "fixture_slow_author") {
 			marker, err := os.OpenFile(filepath.Join(filepath.Dir(output), "author-started"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 			if err == nil {
@@ -124,14 +157,22 @@ func fakeCodex() {
 		}
 		decisions := []any{}
 		for _, match := range regexp.MustCompile(`"id":"([a-f0-9]+)"`).FindAllStringSubmatch(string(prompt), -1) {
-			decisions = append(decisions, map[string]string{"finding_id": match[1], "verdict": verdict, "evidence": "fixture scenario reproduced"})
+			severity := "major"
+			if verdict == "minor" {
+				severity = "minor"
+			}
+			decisions = append(decisions, map[string]any{"refs": refs, "severity": severity, "origin": "introduced", "counterargument": "checked existing safeguards", "evidence_level": map[bool]string{true: "reproduced", false: "static"}[probeCase], "finding_id": match[1], "verdict": verdict, "evidence": "fixture scenario reproduced"})
 		}
 		result = map[string]any{"target_version": target, "decisions": decisions}
 	default:
-		result = map[string]any{"target_version": target, "complete": true, "findings": []any{}, "incomplete_reasons": []string{}, "assessment": "Требования выполнены"}
+		var checks []review.Check
+		for _, name := range review.Categories[role] {
+			checks = append(checks, review.Check{Name: name, Status: "passed", Reason: "fixture references a real line", Refs: refs})
+		}
+		result = map[string]any{"checks": checks, "target_version": target, "complete": true, "findings": []any{}, "incomplete_reasons": []string{}, "assessment": "Требования выполнены"}
 		if role == "review_correctness" && strings.Contains(string(prompt), "Проверь код.") {
 			severity := ""
-			if strings.Contains(string(prompt), "fixture_major_once") {
+			if badReplay || strings.Contains(string(prompt), "fixture_major_once") {
 				severity = "major"
 			} else if strings.Contains(string(prompt), "fixture_minor_once") {
 				severity = "minor"
@@ -140,7 +181,8 @@ func fakeCodex() {
 				marker, err := os.OpenFile(filepath.Join(filepath.Dir(output), severity+"-observed"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 				if err == nil {
 					marker.Close()
-					result.(map[string]any)["findings"] = []any{map[string]string{"title": "fixture finding", "severity": severity, "location": "implemented.txt:1", "scenario": "fixture scenario", "impact": "fixture impact", "evidence": "fixture evidence", "suggested_fix": "fixture fix", "origin": "introduced", "scope_reason": "task acceptance"}}
+					checks[0].Status = "failed"
+					result.(map[string]any)["findings"] = []any{map[string]string{"check": checks[0].Name, "title": "fixture finding", "severity": severity, "location": fmt.Sprintf("%s:%d", refs[len(refs)-1].Path, refs[len(refs)-1].Line), "scenario": "fixture scenario", "impact": "fixture impact", "evidence": "fixture evidence", "suggested_fix": "fixture fix", "origin": "introduced", "scope_reason": "task acceptance"}}
 				}
 			}
 		}

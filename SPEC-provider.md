@@ -69,6 +69,7 @@ Request digest включает логические входы и их хеши
 | `author` | Реализация принятого плана | Чтение, поиск, правка и команды в work |
 | `adjudicator` | Проверка замечаний по фактам | Чтение и поиск снимка и отчётов раунда |
 | `diagnostician` | Причина сбоя или несходимости и следующий шаг | Чтение и поиск доказательств |
+| `test_generator` | Предложение регрессионного теста Go при включённой изоляции | Чтение и поиск отдельного снимка |
 | `review_correctness` | Логика, ошибки и выполнение требований | Чтение и поиск отдельного снимка |
 | `review_compatibility` | Контракты, потребители и совместимость изменения | Чтение и поиск отдельного снимка |
 | `review_minimalism` | Необходимость механизмов и существующие реализации | Чтение и поиск отдельного снимка |
@@ -107,19 +108,24 @@ HTTP-адаптер исполняет цикл запросов и локаль
 
 ## Схемы итоговых объектов
 
-Схемы версии 1 поставляются в `schemas/`, все обязательные объекты закрыты для неизвестных полей. Общая непустая строка имеет minLength 1, идентификатор target задаётся контроллером.
+Схемы строятся в [internal/provider/schema.go](internal/provider/schema.go), все обязательные объекты закрыты для неизвестных полей. Общая непустая строка имеет minLength 1, идентификатор target задаётся контроллером.
 
 | Работа | Обязательные поля |
 |---|---|
 | План | `plan_markdown`, `blockers[]` |
 | Автор | `summary`, `blockers[]`, `commit_message` |
-| Ревью | `target_version`, `complete`, `findings[]`, `incomplete_reasons[]`, `assessment` |
-| Замечание | `title`, `severity`, `location`, `scenario`, `impact`, `evidence`, `suggested_fix`, `origin`, `scope_reason` |
+| Ревью | `target_version`, `complete`, `checks[]`, `findings[]`, `incomplete_reasons[]`, `assessment` |
+| Проверка | `name`, `status`, `reason`, `refs[]` |
+| Ссылка | `path`, `line`, `symbol` |
+| Замечание | `check`, `title`, `severity`, `location`, `scenario`, `impact`, `evidence`, `suggested_fix`, `origin`, `scope_reason` |
 | Арбитраж | `target_version`, `decisions[]` |
-| Решение | `finding_id`, `verdict`, `evidence` |
+| Решение | `finding_id`, `verdict`, `evidence`, `counterargument`, `refs[]`, `severity`, `origin`, `evidence_level` |
+| Генератор теста | `applicable`, `source`, `reason` |
 | Диагностика | `category`, `facts[]`, `evidence[]`, `next_step`, `confidence` |
 
 `severity` принимает `major` или `minor`. `origin` принимает `introduced`, `preexisting_required`, `preexisting_unrelated`, `specification`. `verdict` принимает `confirmed`, `disproved`, `minor`, `unresolved`. `confidence` принимает `high`, `medium`, `low`.
+
+[Категории, подтверждение ссылок и изоляция тестов](docs/evidence-review.md) обязательны для соответствующих ролей.
 
 У полного ревью incomplete_reasons пуст, у неполного содержит конкретный пробел. Арбитр возвращает ровно одно решение на каждый finding ID. Посторонний target, пропущенные ID и пустое доказательство отклоняются.
 

@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"reviewloop/internal/regression"
+	"reviewloop/internal/review"
 )
 
 func object(properties map[string]any) map[string]any {
@@ -22,17 +24,22 @@ func array(item any) map[string]any        { return map[string]any{"type": "arra
 func text() map[string]any                 { return map[string]any{"type": "string", "minLength": 1} }
 func enum(values ...string) map[string]any { return map[string]any{"type": "string", "enum": values} }
 func Schema(role string) map[string]any {
+	ref := object(map[string]any{"path": text(), "line": map[string]any{"type": "integer", "minimum": 1}, "symbol": map[string]any{"type": "string"}})
+	severity := enum("major", "minor")
+	origin := enum("introduced", "preexisting_required", "preexisting_unrelated", "specification")
 	switch role {
+	case "test_generator":
+		return object(map[string]any{"applicable": map[string]any{"type": "boolean"}, "source": map[string]any{"type": "string", "maxLength": 16384}, "reason": text()})
 	case "planner":
 		return object(map[string]any{"plan_markdown": text(), "blockers": array(text())})
 	case "author":
 		return object(map[string]any{"summary": text(), "blockers": array(text()), "commit_message": text()})
 	case "adjudicator":
-		return object(map[string]any{"target_version": text(), "decisions": array(object(map[string]any{"finding_id": text(), "verdict": enum("confirmed", "disproved", "minor", "unresolved"), "evidence": text()}))})
+		return object(map[string]any{"target_version": text(), "decisions": array(object(map[string]any{"finding_id": text(), "severity": severity, "origin": origin, "refs": array(ref), "counterargument": text(), "evidence_level": enum("static", "reproduced"), "verdict": enum("confirmed", "disproved", "minor", "unresolved"), "evidence": text()}))})
 	case "diagnostician":
 		return object(map[string]any{"category": enum("implementation", "plan", "environment", "provider", "unknown"), "facts": array(text()), "evidence": array(text()), "next_step": text(), "confidence": enum("high", "medium", "low")})
 	default:
-		return object(map[string]any{"target_version": text(), "complete": map[string]any{"type": "boolean"}, "findings": array(object(map[string]any{"title": text(), "severity": enum("major", "minor"), "location": text(), "scenario": text(), "impact": text(), "evidence": text(), "suggested_fix": text(), "origin": enum("introduced", "preexisting_required", "preexisting_unrelated", "specification"), "scope_reason": text()})), "incomplete_reasons": array(text()), "assessment": text()})
+		return object(map[string]any{"target_version": text(), "complete": map[string]any{"type": "boolean"}, "checks": array(object(map[string]any{"name": enum(review.Categories[role]...), "status": enum("passed", "failed", "not_applicable", "insufficient_evidence"), "reason": text(), "refs": array(ref)})), "findings": array(object(map[string]any{"check": text(), "title": text(), "severity": severity, "location": text(), "scenario": text(), "impact": text(), "evidence": text(), "suggested_fix": text(), "origin": origin, "scope_reason": text()})), "incomplete_reasons": array(text()), "assessment": text()})
 	}
 }
 func Validate(role, target string, data []byte) (map[string]any, error) {
@@ -68,6 +75,20 @@ func Validate(role, target string, data []byte) (map[string]any, error) {
 		reasons := result["incomplete_reasons"].([]any)
 		if complete && len(reasons) != 0 || !complete && len(reasons) == 0 {
 			return nil, fmt.Errorf("invalid_output: complete не соответствует incomplete_reasons")
+		}
+	}
+	if role == "test_generator" {
+		if result["applicable"].(bool) {
+			if err := regression.Validate(result["source"].(string)); err != nil {
+				return nil, fmt.Errorf("invalid_output: %w", err)
+			}
+		} else if result["source"] != "" {
+			return nil, fmt.Errorf("invalid_output: source must be empty")
+		}
+	}
+	if role == "adjudicator" || strings.HasPrefix(role, "review_") {
+		if err := review.Validate(role, data); err != nil {
+			return nil, fmt.Errorf("invalid_output: %w", err)
 		}
 	}
 	return result, nil

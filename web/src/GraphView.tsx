@@ -14,7 +14,7 @@ const gateLabels: Record<string, string> = {
   "gate-code": "Принятое ревью кода",
   "gate-publication": "Подтверждение доставки",
 };
-const reviewOrder = [...reviewRoles, "adjudicator"];
+const reviewOrder = [...reviewRoles, "test_generator", "adjudicator"];
 
 function nodeLabel(node: GraphNode) {
   return gateLabels[node.id] ?? label(node.label);

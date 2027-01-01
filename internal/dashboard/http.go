@@ -18,6 +18,7 @@ import (
 	"reviewloop/internal/contract"
 	"reviewloop/internal/control"
 	"reviewloop/internal/process"
+	"reviewloop/internal/review"
 	"reviewloop/web"
 )
 
@@ -73,6 +74,15 @@ func (s *Server) Handler() http.Handler {
 		}
 		result, err := s.Service.Action(r.Context(), r.PathValue("id"), action)
 		respond(w, result, err)
+	})
+	mux.HandleFunc("GET /api/v1/runs/{id}/memory", func(w http.ResponseWriter, r *http.Request) {
+		run, err := s.Service.Store.Get(r.Context(), r.PathValue("id"))
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		facts, err := s.Service.Store.Recall(r.Context(), run, run.Task)
+		respond(w, facts, err)
 	})
 	mux.HandleFunc("GET /api/v1/runs/{id}/metrics", func(w http.ResponseWriter, r *http.Request) {
 		metrics, err := s.Service.Store.Metrics(r.Context(), r.PathValue("id"))
@@ -458,7 +468,7 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 					node["job_outcome"], node["job_summary"], node["job_plan"], node["job_blockers"] = outcome, summary, plan, blockers
 				}
 			}
-			if round, isReview := latestReview[job.Kind]; isReview && job.Round == round {
+			if round, isReview := latestReview[job.Kind]; isReview && job.Round == round && job.Role != "test_generator" {
 				if report := s.reviewReport(r.Context(), job); report != nil {
 					node["job_review"] = report
 				}
@@ -514,6 +524,7 @@ func (s *Server) readJobResult(ctx context.Context, job contract.Job, result any
 }
 
 type reviewReport struct {
+	Checks     []review.Check        `json:"checks,omitempty"`
 	Assessment string                `json:"assessment,omitempty"`
 	Findings   []reviewReportFinding `json:"findings,omitempty"`
 	Verdicts   map[string]int        `json:"verdicts,omitempty"`
@@ -526,6 +537,7 @@ type reviewReportFinding struct {
 
 func (s *Server) reviewReport(ctx context.Context, job contract.Job) *reviewReport {
 	var result struct {
+		Checks     []review.Check        `json:"checks"`
 		Assessment string                `json:"assessment"`
 		Findings   []reviewReportFinding `json:"findings"`
 		Decisions  []contract.Decision   `json:"decisions"`
@@ -533,7 +545,7 @@ func (s *Server) reviewReport(ctx context.Context, job contract.Job) *reviewRepo
 	if !s.readJobResult(ctx, job, &result) {
 		return nil
 	}
-	report := &reviewReport{Assessment: previewText(result.Assessment, 1000), Findings: result.Findings}
+	report := &reviewReport{Checks: result.Checks, Assessment: previewText(result.Assessment, 1000), Findings: result.Findings}
 	if job.Role == "adjudicator" {
 		report.Verdicts = make(map[string]int)
 		for _, decision := range result.Decisions {
