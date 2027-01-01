@@ -89,8 +89,9 @@ func root() *cobra.Command {
 	serve := &cobra.Command{Use: "serve", Short: "Запустить контроллер"}
 	listen := serve.Flags().String("listen", "127.0.0.1:8787", "Loopback адрес HTTP")
 	maxRuns := serve.Flags().Int("max-runs", 2, "Лимит активных запусков")
+	scheduler := serve.Flags().String("scheduler", "", "Trusted JQL intake configuration file")
 	serve.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
-		return serveController(cmd.Context(), c.dir, *listen, *maxRuns)
+		return serveController(cmd.Context(), c.dir, *listen, *maxRuns, *scheduler)
 	})
 	root.AddCommand(serve)
 	evaluation := &cobra.Command{Use: "eval", Args: cobra.NoArgs, Short: "Проверить ревью на фиксированных изменениях Go"}
@@ -578,7 +579,28 @@ func (c *cli) doctor(ctx context.Context, path string) error {
 	}
 	return c.print(reports)
 }
-func serveController(parent context.Context, dir, listen string, maxRuns int) error {
+func readIntake(path string) (*control.Intake, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var i control.Intake
+	if err = contract.Decode(data, &i); err != nil {
+		return nil, err
+	}
+	for n, p := range i.Projects {
+		name := p.File
+		if !filepath.IsAbs(name) {
+			name = filepath.Join(filepath.Dir(path), name)
+		}
+		i.Projects[n].Profile, err = readProfile(name)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &i, i.Validate()
+}
+func serveController(parent context.Context, dir, listen string, maxRuns int, scheduler string) error {
 	if maxRuns < 1 {
 		return fmt.Errorf("max-runs должен быть положительным")
 	}
@@ -631,7 +653,14 @@ func serveController(parent context.Context, dir, listen string, maxRuns int) er
 	}
 	service := control.New(ctx, database)
 	service.MaxRuns = maxRuns
-	go service.Loop()
+	if scheduler != "" {
+		service.Intake, err = readIntake(scheduler)
+		if err != nil {
+			return err
+		}
+	}
+	loopDone := make(chan struct{})
+	go func() { defer close(loopDone); service.Loop() }()
 	server := &dashboard.Server{Service: service, Token: contract.ID() + contract.ID(), URL: "http://" + httpListener.Addr().String()}
 	handler := server.Handler()
 	httpServer := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, BaseContext: func(net.Listener) context.Context { return ctx }}
@@ -649,6 +678,7 @@ func serveController(parent context.Context, dir, listen string, maxRuns int) er
 	defer stop()
 	dashboard.Shutdown(shutdown, httpServer, rpcServer)
 	service.Shutdown()
+	<-loopDone
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

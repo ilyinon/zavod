@@ -252,6 +252,7 @@ type Sync struct {
 	Candidate string `json:"candidate"`
 }
 type Run struct {
+	Scheduled             bool                  `json:"scheduled,omitempty"`
 	Sync                  *Sync                 `json:"target_sync,omitempty"`
 	Revisions             int                   `json:"input_revisions,omitempty"`
 	Clock                 Clock                 `json:"clock"`
