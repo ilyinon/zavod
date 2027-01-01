@@ -7,45 +7,50 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
-	"reviewloop/internal/contract"
 	"sort"
+	"strconv"
 	"strings"
+
+	"reviewloop/internal/contract"
 )
 
 type Context struct {
 	Anchors                                           map[string]contract.Ref
 	Required                                          []string
-	Signals                                           string
+	Signals                                           Signals
 	Declarations, Callers, Tests, Interfaces, Imports []string
 	Partial                                           bool
 }
 
 func (c Context) Prompt(role string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Обязательные файлы для ссылок %q. Подсказки AST, совпадения имён требуют проверки. Неполный индекс: %t.\n", c.Required, c.Partial)
+	fmt.Fprintf(&b, "Files in scope %q. Verify AST name matches. Partial index: %t.\n", c.Required, c.Partial)
 	add := func(kind string, rows []string) {
 		if len(rows) > 0 {
 			fmt.Fprintf(&b, "%s: %s\n", kind, strings.Join(rows[:min(24, len(rows))], ", "))
 		}
 	}
-	for _, file := range c.Required {
-		if ref, ok := c.Anchors[file]; ok {
-			fmt.Fprintf(&b, "Включи в refs изменённое объявление %s:%d с symbol=%s.\n", ref.Path, ref.Line, ref.Symbol)
+	if role != "adjudicator" {
+		fmt.Fprintln(&b, "Cover every file in scope in checks[].refs.")
+		for _, file := range c.Required {
+			if ref, ok := c.Anchors[file]; ok {
+				fmt.Fprintf(&b, "Cite changed declaration %s:%d with symbol=%s.\n", ref.Path, ref.Line, ref.Symbol)
+			}
 		}
 	}
-	add("Изменённые объявления", c.Declarations)
+	add("Changed declarations", c.Declarations)
 	switch role {
 	case "review_compatibility":
-		add("Интерфейсы", c.Interfaces)
-		add("Возможные вызовы", c.Callers)
+		add("Interfaces", c.Interfaces)
+		add("Possible callers", c.Callers)
 	case "review_consistency", "review_minimalism":
-		add("Импорты", c.Imports)
-		add("Интерфейсы", c.Interfaces)
-		add("Возможные вызовы", c.Callers)
+		add("Imports", c.Imports)
+		add("Interfaces", c.Interfaces)
+		add("Possible callers", c.Callers)
 	default:
-		add("Связанные тесты", c.Tests)
-		add("Возможные вызовы", c.Callers)
-		add("Интерфейсы", c.Interfaces)
+		add("Related tests", c.Tests)
+		add("Possible callers", c.Callers)
+		add("Interfaces", c.Interfaces)
 	}
 	return b.String()
 }
@@ -66,8 +71,8 @@ func Build(root string, changed []string, plan bool) (Context, error) {
 		data, _ := dir.ReadFile(file)
 		return data
 	}
-	if data := read("head/go.mod"); len(data) > 0 {
-		c.Signals = "go.mod " + string(data)
+	if st, err := dir.Lstat("head/go.mod"); err == nil {
+		c.Signals.GoModule = st.Mode().IsRegular()
 	}
 	if plan {
 		c.Required = []string{"artifacts/plan.md"}
@@ -79,7 +84,7 @@ func Build(root string, changed []string, plan bool) (Context, error) {
 		if !fs.ValidPath(rel) || rel == "." {
 			return c, fmt.Errorf("invalid changed path %q", rel)
 		}
-		c.Signals += "\n" + rel
+		c.Signals.Paths = append(c.Signals.Paths, rel)
 		// Compare declaration contents, ignoring pure line shifts. Names only
 		// suggest callers; overloaded method names may refer to other types.
 		type decl struct {
@@ -107,9 +112,20 @@ func Build(root string, changed []string, plan bool) (Context, error) {
 				c.Partial = true
 				continue
 			}
+			if !c.Signals.Concurrent {
+				ast.Inspect(f, func(node ast.Node) bool {
+					switch node.(type) {
+					case *ast.GoStmt, *ast.ChanType, *ast.SendStmt, *ast.SelectStmt:
+						c.Signals.Concurrent = true
+					}
+					return !c.Signals.Concurrent
+				})
+			}
 			for _, imp := range f.Imports {
 				c.Imports = append(c.Imports, imp.Path.Value)
-				c.Signals += " " + imp.Path.Value
+				if name, err := strconv.Unquote(imp.Path.Value); err == nil {
+					c.Signals.Imports = append(c.Signals.Imports, name)
+				}
 			}
 			for _, d := range f.Decls {
 				record := func(id *ast.Ident) {

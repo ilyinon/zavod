@@ -35,7 +35,7 @@ func TestRegistryAndGoContext(t *testing.T) {
 	}
 	put(t, dir, "head/go.mod", "module local\nrequire go.temporal.io/sdk v1.1.1")
 	put(t, dir, "base/update.go", "package test\nfunc Same(){}\nfunc Update(){Same()}")
-	put(t, dir, "head/update.go", "package test\nfunc Same(){}\nfunc Update(){}")
+	put(t, dir, "head/update.go", "package test\nimport _ \"go.temporal.io/sdk/workflow\"\nfunc Same(){}\nfunc Update(){}")
 	put(t, dir, "head/call.go", "package test\ntype X interface{ Update() }\nfunc Run(){Update()}")
 	put(t, dir, "head/update_test.go", "package test\nfunc TestUpdate(){Update()}")
 	put(t, dir, "base/removed.go", "package test\nfunc Old(){}")
@@ -49,7 +49,7 @@ func TestRegistryAndGoContext(t *testing.T) {
 	if len(c.Callers) != 1 || len(c.Interfaces) != 1 || len(c.Tests) != 1 || len(c.Required) != 2 || c.Required[0] != "base/removed.go" {
 		t.Fatalf("index: %+v", c)
 	}
-	prompt := skills.Prompt("review_correctness", c.Signals)
+	prompt := skills.Prompt(skills.Select("review_correctness", c.Signals))
 	if !strings.Contains(prompt, "custom rules") || !strings.Contains(prompt, "# temporal") || !strings.Contains(prompt, "# go") {
 		t.Fatal(prompt)
 	}

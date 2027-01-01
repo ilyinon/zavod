@@ -80,7 +80,7 @@ func (s *Service) Prepare(ctx context.Context, input contract.CreateRun) (contra
 	if err != nil {
 		return r, nil, err
 	}
-	skills, err := review.Load(input.Profile.SkillsDir)
+	skills, err := review.LoadTopics(input.Profile.SkillsDir, input.Profile.SkillTopics)
 	if err != nil {
 		return r, nil, err
 	}

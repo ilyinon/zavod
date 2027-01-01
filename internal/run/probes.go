@@ -12,6 +12,7 @@ import (
 	"reviewloop/internal/contract"
 	"reviewloop/internal/process"
 	"reviewloop/internal/regression"
+	"reviewloop/internal/review"
 )
 
 // Only a named failing assertion is reproduction evidence. Compilation,
@@ -28,7 +29,7 @@ type probeSet struct {
 	evidence map[string]string
 }
 
-func (e *Engine) probes(ctx context.Context, r contract.Run, root, target string, round int, findings []contract.Finding) (probeSet, error) {
+func (e *Engine) probes(ctx context.Context, r contract.Run, root, target string, round int, findings []contract.Finding, signals review.Signals) (probeSet, error) {
 	ps := probeSet{map[string]probeReport{}, map[string]string{}}
 	if r.Phase != "code_review" || r.Profile.RegressionImage == "" {
 		return ps, nil
@@ -40,8 +41,9 @@ func (e *Engine) probes(ctx context.Context, r contract.Run, root, target string
 		}
 		pkg := path.Dir(strings.TrimPrefix(file, "head/"))
 		data, _ := json.Marshal(f)
-		instruction := "Напиши один TestReviewLoopRegression для пакета " + pkg + ". Если сценарий нельзя проверить таким тестом, верни applicable=false, пустой source и объясни reason. В противном случае верни source целого файла с импортами и функцией. Вызови t.Fatal или t.Fatalf с REVIEWLOOP_EXPECTED в первом строковом литерале при нарушении ожидаемого свойства. Не вызывай t.Skip. Замечание " + string(data)
-		result, sourceID, err := e.jobWith(ctx, r, "test_generator", contract.Digest([]string{target, f.ID, "probe-v1"}), round, instruction, jobPolicy{signals: file})
+		instruction := "For package directory " + pkg + ", return a complete file with imports and only TestReviewLoopRegression. On contract violation call t.Fatal or t.Fatalf directly with REVIEWLOOP_EXPECTED in the first string literal. Never skip. If infeasible, return applicable=false with empty source and explain why in reason. Finding: " + string(data)
+		signals.Paths = []string{file}
+		result, sourceID, err := e.jobWith(ctx, r, "test_generator", contract.Digest([]string{target, f.ID, "probe-v1"}), round, instruction, jobPolicy{signals: signals})
 		if err != nil {
 			return ps, err
 		}

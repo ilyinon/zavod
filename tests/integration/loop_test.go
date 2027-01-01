@@ -68,7 +68,7 @@ func fakeCodex() {
 			panic(fmt.Sprintf("model/effort arguments missing: %q", os.Args))
 		}
 	}
-	match := regexp.MustCompile(`Роль (\w+)\. Target ([a-f0-9]+)\.`).FindStringSubmatch(string(prompt))
+	match := regexp.MustCompile(`Role (\w+)\. Target ([a-f0-9]+)\.`).FindStringSubmatch(string(prompt))
 	if len(match) != 3 {
 		panic("неверный prompt")
 	}
@@ -83,7 +83,7 @@ func fakeCodex() {
 	}
 	var result any
 	ref := contract.Ref{Path: "artifacts/plan.md", Line: 1}
-	if strings.Contains(string(prompt), "Проверь код.") || role == "adjudicator" {
+	if strings.Contains(string(prompt), "Review the code.") || role == "adjudicator" {
 		ref.Path = "head/implemented.txt"
 	}
 	refs := []contract.Ref{ref}
@@ -170,7 +170,7 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 			checks = append(checks, review.Check{Name: name, Status: "passed", Reason: "fixture references a real line", Refs: refs})
 		}
 		result = map[string]any{"checks": checks, "target_version": target, "complete": true, "findings": []any{}, "incomplete_reasons": []string{}, "assessment": "Требования выполнены"}
-		if role == "review_correctness" && strings.Contains(string(prompt), "Проверь код.") {
+		if role == "review_correctness" && strings.Contains(string(prompt), "Review the code.") {
 			severity := ""
 			if badReplay || strings.Contains(string(prompt), "fixture_major_once") {
 				severity = "major"
@@ -247,6 +247,17 @@ func TestAC01LocalCycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := contract.CreateRun{OperationID: contract.ID(), Key: "TEST-1", Repo: source, Base: "main", Task: "Добавить implemented.txt с текстом done.", Profile: profile(t)}
+	dir := t.TempDir()
+	input.Profile.SkillsDir = dir
+	input.Profile.SkillTopics = map[string]contract.SkillTopic{"example": {Roles: []string{"author"}, Keywords: []string{"implemented"}}}
+	if err := os.Mkdir(filepath.Join(dir, "example"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const rule = "Check the exact example output."
+	file := filepath.Join(dir, "example", "SKILL.md")
+	if err := os.WriteFile(file, []byte(rule), 0600); err != nil {
+		t.Fatal(err)
+	}
 	receipt, err := service.Create(ctx, input)
 	if err != nil {
 		t.Fatal(err)
@@ -254,6 +265,9 @@ func TestAC01LocalCycle(t *testing.T) {
 	repeat, err := service.Create(ctx, input)
 	if err != nil || repeat.RunID != receipt.RunID {
 		t.Fatalf("idempotency: %+v %v", repeat, err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
 	}
 	go service.Loop()
 	defer service.Shutdown()
@@ -292,6 +306,46 @@ func TestAC01LocalCycle(t *testing.T) {
 			if !job.Reusable {
 				t.Fatal("incomplete review accepted")
 			}
+		}
+	}
+	artifacts, err := db.Artifacts(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompts := map[string]string{}
+	selections := map[string][]review.Selection{}
+	for _, a := range artifacts {
+		if a.Kind != "skill_selection" && a.Kind != "prompt" {
+			continue
+		}
+		_, body, err := db.Artifact(ctx, a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Kind == "prompt" {
+			prompts[a.JobID] = string(body)
+			continue
+		}
+		var trace struct {
+			Attempt string             `json:"attempt_id"`
+			Skills  []review.Selection `json:"skills"`
+		}
+		if err = json.Unmarshal(body, &trace); err != nil || trace.Attempt == "" {
+			t.Fatalf("invalid selection: %s", body)
+		}
+		selections[a.JobID] = trace.Skills
+	}
+	for _, job := range jobs {
+		selected := selections[job.ID]
+		prompt := prompts[job.ID]
+		if len(selected) == 0 || selected[0].Name != job.Role || !strings.Contains(prompt, "# "+job.Role+"\n") || strings.Count(prompt, input.Task) != 1 {
+			t.Fatalf("wrong prompt or trace for %s", job.Role)
+		}
+		if strings.Contains(prompt, rule) != (job.Role == "author") {
+			t.Fatalf("wrong frozen instructions for %s", job.Role)
+		}
+		if strings.Contains(prompt, "complete=false") != strings.HasPrefix(job.Role, "review_") {
+			t.Fatalf("wrong completion contract for %s", job.Role)
 		}
 	}
 	metrics, err := db.Metrics(ctx, run.ID)
@@ -625,7 +679,7 @@ func TestCodexSolHighProfile(t *testing.T) {
 	_, log, err := provider.New().Call(context.Background(), provider.Request{
 		Job:     contract.Job{ID: contract.ID(), AttemptID: contract.ID(), Role: "planner", Target: target},
 		Profile: p, Root: t.TempDir(), ExecutionDir: t.TempDir(),
-		Prompt: "Роль planner. Target " + target + ". fixture_expect_sol_high",
+		Prompt: "Role planner. Target " + target + ". fixture_expect_sol_high",
 	})
 	if err != nil {
 		t.Fatalf("Codex model/effort forwarding: %v %s", err, log)
@@ -643,7 +697,7 @@ func TestCodexLargeJSONEvent(t *testing.T) {
 	_, log, err := provider.New().Call(context.Background(), provider.Request{
 		Job:     contract.Job{ID: contract.ID(), AttemptID: contract.ID(), Role: "planner", Target: target},
 		Profile: profile(t), Root: t.TempDir(), ExecutionDir: t.TempDir(),
-		Prompt: "Роль planner. Target " + target + ". fixture_large_event",
+		Prompt: "Role planner. Target " + target + ". fixture_large_event",
 	})
 	if err != nil {
 		t.Fatalf("large complete event rejected: %v (log bytes %d)", err, len(log))

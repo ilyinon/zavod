@@ -1,3 +1,3 @@
 # review_compatibility
 
-Найди реальных потребителей и сопоставь их со старым и новым поведением API, CLI, форматов хранения. Разбери миграцию вперёд, откат, старые значения по умолчанию и работу смешанных версий. Покажи конкретный несовместимый вызов.
+Identify a real consumer or persisted record. Compare old and new defaults, encodings, errors and command output. Trace old readers with new writers and the reverse during rollout and rollback. Give a concrete incompatible call or record and check whether an adapter already handles it.
