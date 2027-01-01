@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"unicode"
 
 	"reviewloop/internal/contract"
 	"reviewloop/internal/process"
@@ -33,6 +34,36 @@ func render(v any) string {
 		return ""
 	}
 	return string(b)
+}
+
+// ADF stores empty paragraphs and formatting as JSON objects. Only the
+// visible text of an acceptance document can describe a requirement.
+func acceptanceText(v any) string {
+	doc, ok := v.(map[string]any)
+	if !ok || doc["type"] != "doc" {
+		return render(v)
+	}
+	var b strings.Builder
+	var walk func(map[string]any)
+	walk = func(n map[string]any) {
+		kind, _ := n["type"].(string)
+		if kind == "text" {
+			text, _ := n["text"].(string)
+			b.WriteString(text)
+		}
+		children, _ := n["content"].([]any)
+		for _, child := range children {
+			if c, ok := child.(map[string]any); ok {
+				walk(c)
+			}
+		}
+		switch kind {
+		case "hardBreak", "paragraph", "heading", "codeBlock":
+			b.WriteByte('\n')
+		}
+	}
+	walk(doc)
+	return strings.TrimFunc(b.String(), func(r rune) bool { return unicode.IsSpace(r) || r == '\u200b' || r == '\ufeff' })
 }
 
 type jiraComment struct {
@@ -112,7 +143,7 @@ func loadContext(ctx context.Context, s contract.Sources, transport http.RoundTr
 	}
 	acceptance := map[string]string{}
 	for _, field := range s.AcceptanceFields {
-		value := process.Redact(render(x.Fields[field]), []string{os.Getenv(s.Jira.TokenEnv)})
+		value := process.Redact(acceptanceText(x.Fields[field]), []string{os.Getenv(s.Jira.TokenEnv)})
 		if value == "" {
 			return nil, fmt.Errorf("missing required Jira field %s", field)
 		}

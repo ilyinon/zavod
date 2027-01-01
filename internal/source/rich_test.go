@@ -70,3 +70,38 @@ func TestRichImport(t *testing.T) {
 		t.Fatal("missing field allowed")
 	}
 }
+
+func TestAcceptanceDocument(t *testing.T) {
+	t.Setenv("SRC_TOKEN", "private-token")
+	t.Setenv("SRC_EMAIL", "a@example.org")
+	s := contract.Sources{Jira: contract.Endpoint{TokenEnv: "SRC_TOKEN", EmailEnv: "SRC_EMAIL", Edition: "cloud", URL: "https://jira.example"}, AcceptanceFields: []string{"customfield_1"}, AcceptanceChecks: map[string]string{"customfield_1": "unit"}}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ field, want string }{
+		{`""`, ""},
+		{`{"type":"doc","version":1,"content":[{"type":"paragraph","content":[]}]}`, ""},
+		{`{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"  \u00a0 "},{"type":"hardBreak"}]}]}`, ""},
+		{`{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Keep "},{"type":"text","text":"retries","marks":[{"type":"strong"}]}]},{"type":"paragraph","content":[{"type":"text","text":"No duplicates"}]}]}`, "Keep retries\nNo duplicates"},
+		{`"preserve retries"`, "preserve retries"},
+	} {
+		tr := transport(func(r *http.Request) (*http.Response, error) {
+			return reply(`{"id":"4","key":"GO-1","fields":{"summary":"Title","updated":"yesterday","customfield_1":` + tc.field + `}}`)
+		})
+		docs, err := loadContext(context.Background(), s, tr, "GO-1")
+		if tc.want == "" {
+			if err == nil || !strings.Contains(err.Error(), "missing required Jira field") {
+				t.Fatalf("%s: %v", tc.field, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := contract.Profile{Sources: &s}
+		p.Checks.Required = []contract.Command{{ID: "unit", Argv: []string{"go", "test", "./..."}}}
+		if err = p.BindAcceptance(docs[0]); err != nil || len(p.Criteria) != 1 || p.Criteria[0].Expected != tc.want {
+			t.Fatal(p.Criteria, err)
+		}
+	}
+}

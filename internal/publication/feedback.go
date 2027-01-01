@@ -57,9 +57,14 @@ func classify(text string) string {
 	return "review"
 }
 
+const (
+	feedbackBatchSize = 16
+	maxNoteBytes      = 8192
+	MaxRepairBytes    = feedbackBatchSize * maxNoteBytes
+)
+
 // Only an authorized current command or a narrow, current repair request
 // can reopen a run. Ambiguous comments go to manual review.
-
 func (c *Client) Feedback(ctx context.Context, r contract.Run) ([]contract.Note, error) {
 	p, g := r.Publication, r.Profile.GitLab
 	if p == nil || g == nil || len(g.ReviewerIDs) == 0 || r.CandidateSHA == "" || p.CandidateSHA != r.CandidateSHA {
@@ -90,6 +95,8 @@ func (c *Client) Feedback(ctx context.Context, r contract.Run) ([]contract.Note,
 	deliveredAt, _ := time.Parse(time.RFC3339Nano, p.ObservedAt)
 	var latest time.Time
 	var notes []contract.Note
+	limit := feedbackBatchSize
+	overflow := false
 	for _, d := range threads {
 		if d.ID == "" || len(d.Notes) == 0 || d.Notes[0].Resolved {
 			continue
@@ -128,10 +135,18 @@ func (c *Client) Feedback(ctx context.Context, r contract.Run) ([]contract.Note,
 					}
 				}
 			}
+			if len(text) > maxNoteBytes {
+				category, suggestion, text = "oversized", true, "Review this oversized comment in GitLab."
+			}
 			entry := contract.Note{Category: category, Suggestion: suggestion, Project: g.ProjectID, MR: p.MRIID, Discussion: d.ID, ID: n.ID, Author: n.Author.ID, Hash: contract.Hash([]byte(n.Body)), SHA: sha, Text: process.Redact(text, workspace.Secrets(r.Profile))}
 			if !seen[key(entry)] {
-				if len(text) > 8192 || len(notes) >= 16 {
-					return nil, fmt.Errorf("review feedback exceeds limit")
+				// Apply the quiet period across the entire discussion set.
+				if !suggestion && updated.After(latest) {
+					latest = updated
+				}
+				if len(notes) >= limit {
+					overflow = true
+					continue
 				}
 				if n.Position != nil {
 					entry.Path, entry.Line = n.Position.Path, n.Position.Line
@@ -139,8 +154,10 @@ func (c *Client) Feedback(ctx context.Context, r contract.Run) ([]contract.Note,
 						entry.Path, entry.Line = n.Position.OldPath, n.Position.OldLine
 					}
 				}
-				if !suggestion && updated.After(latest) {
-					latest = updated
+				// Suggestions can wait for another poll. Capture adjacent
+				// repair batches in this snapshot before a push changes SHA.
+				if !entry.Suggestion {
+					limit = 8 * feedbackBatchSize
 				}
 				notes = append(notes, entry)
 				seen[key(entry)] = true
@@ -156,6 +173,17 @@ func (c *Client) Feedback(ctx context.Context, r contract.Run) ([]contract.Note,
 	}
 	if len(notes) == 0 {
 		return nil, contract.Fail("no_feedback", "No new authorized feedback for this SHA")
+	}
+	// Do not advance the branch while unrecorded notes would go stale.
+	// Drain oversized discussions as bounded, visible manual-review pages.
+	if overflow && limit > feedbackBatchSize {
+		notes = notes[:feedbackBatchSize]
+		for i := range notes {
+			if !notes[i].Suggestion {
+				notes[i].Suggestion = true
+				notes[i].Category = "repair_limit"
+			}
+		}
 	}
 	return notes, nil
 }
