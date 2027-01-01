@@ -20,15 +20,26 @@ var failedTest = regexp.MustCompile(`(?m)--- FAIL: (Test[A-Za-z0-9_]+)`)
 // logs or a model's unverified diagnosis as facts about a later task.
 func (e *Engine) complete(ctx context.Context, r contract.Run, finish func(*contract.Run) error) error {
 	var facts []store.Fact
-	if !r.Profile.DisableMemory && r.Repo != "" && len(r.Gates["checks"].Artifacts) > 0 {
-		paths, err := workspace.Git(ctx, filepath.Join(e.Store.RunDir(r.ID), "work"), "diff", "--name-only", r.BaseSHA, r.CandidateSHA, "--")
+	var artifacts []contract.Artifact
+	if r.Profile.GitLab != nil && r.AuthorArtifact != "" && r.CandidateSHA != r.BaseSHA {
+		draft, err := e.mrDraft(ctx, r)
 		if err != nil {
 			return err
 		}
-		paths = strings.Join(strings.Fields(paths), ", ")
-		if len(paths) > 500 {
-			paths = paths[:500]
+		artifacts = append(artifacts, draft)
+	}
+	var stats *contract.DiffStats
+	var paths string
+	if r.Repo != "" && len(r.Gates["checks"].Artifacts) > 0 {
+		raw, err := workspace.Git(ctx, filepath.Join(e.Store.RunDir(r.ID), "work"), "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", r.BaseSHA, r.CandidateSHA, "--")
+		if err == nil {
+			stats, paths, err = parseNumstat(raw, r.CandidateSHA)
 		}
+		if err != nil && !r.Profile.DisableMemory {
+			return err
+		}
+	}
+	if !r.Profile.DisableMemory && stats != nil {
 		ids := r.Gates["checks"].Artifacts
 		passed := map[string]string{}
 		for _, id := range ids {
@@ -104,6 +115,7 @@ func (e *Engine) complete(ctx context.Context, r contract.Run, finish func(*cont
 		if cur.InputVersion != r.InputVersion || cur.CandidateSHA != r.CandidateSHA || cur.Status != "running" {
 			return context.Canceled
 		}
+		cur.DiffStats = stats
 		return finish(cur)
-	}, facts)
+	}, facts, artifacts...)
 }

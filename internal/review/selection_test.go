@@ -58,8 +58,8 @@ func TestSkillRouting(t *testing.T) {
 		signals Signals
 		want    string
 	}{
-		{"planner", Signals{}, "planner requirements_analysis codebase_exploration architecture"},
-		{"author", Signals{}, "author self_review testing"},
+		{"planner", Signals{}, "planner requirements_analysis codebase_exploration architecture ponytail impact_analysis"},
+		{"author", Signals{}, "author self_review testing ponytail impact_analysis"},
 		{"diagnostician", Signals{}, "diagnostician root_cause_analysis"},
 		{"review_minimalism", Signals{}, "review_minimalism architecture"},
 		{"review_consistency", Signals{}, "review_consistency architecture"},
@@ -67,11 +67,25 @@ func TestSkillRouting(t *testing.T) {
 		{"review_compatibility", Signals{}, "review_compatibility"},
 		{"adjudicator", Signals{}, "adjudicator"},
 		{"test_generator", Signals{Task: "integration tests"}, "test_generator testing"},
+		{"author", Signals{Bugfix: true, MRFeedback: true, GitLab: true, ExtraContext: true}, "author self_review testing ponytail impact_analysis context_hygiene regression_first receiving_code_review mr_description"},
+		{"planner", Signals{Task: "Исправь ошибку"}, "planner requirements_analysis codebase_exploration architecture ponytail impact_analysis regression_first"},
+		{"review_correctness", Signals{Paths: []string{"handler_test.go"}}, "review_correctness testing test_integrity go"},
+		{"adjudicator", Signals{Paths: []string{"go.mod"}}, "adjudicator go go_dependencies"},
+		{"adjudicator", Signals{Task: "flaky tests"}, "adjudicator flaky_tests"},
+		{"adjudicator", Signals{Task: "workflow replay"}, "adjudicator temporal_replay temporal"},
+		{"adjudicator", Signals{Task: "transactional outbox"}, "adjudicator transactional_outbox"},
+		{"adjudicator", Signals{Task: "retry backoff"}, "adjudicator retry_policy"},
+		{"adjudicator", Signals{Task: "SIGTERM"}, "adjudicator graceful_shutdown"},
+		{"adjudicator", Signals{Task: "configuration"}, "adjudicator configuration_management"},
+		{"adjudicator", Signals{Task: "fuzzing"}, "adjudicator go_fuzzing"},
+		{"adjudicator", Signals{Task: "architecture audit"}, "adjudicator architecture_audit"},
+		{"test_generator", Signals{Fuzz: true, MRFeedback: true, Bugfix: true, CIFailure: true, GitLab: true}, "test_generator testing"},
+		{"author", Signals{Task: "Discuss MR feedback and CI failures", Paths: []string{"docs/config.md"}}, "author self_review testing ponytail impact_analysis"},
 		{"adjudicator", Signals{Task: "Изменить обработку ошибок в Go"}, "adjudicator go"},
 		{"adjudicator", Signals{Task: "helmets prototype gopher temporalities", Paths: []string{"docs/temporal.md", "README.md"}, GoModule: true}, "adjudicator"},
 		{"adjudicator", Signals{Paths: []string{".gitlab/ci/test.yml", "chart/templates/service.yaml"}}, "adjudicator gitlab_ci kubernetes"},
-		{"author", Signals{Task: "Почини GitLab CI"}, "author self_review testing gitlab_ci gitlab_ci_repair"},
-		{"diagnostician", Signals{CIFailure: true}, "diagnostician root_cause_analysis gitlab_ci gitlab_ci_repair"},
+		{"author", Signals{Task: "Почини GitLab CI"}, "author self_review testing ponytail impact_analysis gitlab_ci gitlab_ci_repair"},
+		{"diagnostician", Signals{CIFailure: true}, "diagnostician root_cause_analysis gitlab_ci gitlab_ci_repair failure_learning"},
 		{"review_correctness", Signals{Paths: []string{"internal/activity.go"}, Imports: []string{"go.temporal.io/sdk/activity"}}, "review_correctness testing temporal go distributed_systems"},
 		{"review_compatibility", Signals{Paths: []string{"service.proto"}}, "review_compatibility grpc api_design"},
 		{"review_correctness", Signals{Paths: []string{"db/migrations/002.sql"}, Task: "PostgreSQL"}, "review_correctness testing postgresql database_migrations"},
@@ -101,9 +115,18 @@ func TestSkillRouting(t *testing.T) {
 
 func TestSkillSelectionIsBoundedAndDeterministic(t *testing.T) {
 	r := registry(t)
-	s := Signals{Task: "security grpc postgres API temporal Kubernetes gitlab ci", Paths: []string{"a.go", "b.go"}, Imports: []string{"sync", "sync", "github.com/jackc/pgx/v5"}}
+	s := Signals{CIFailure: true, MRFeedback: true, Bugfix: true, GitLab: true, Task: "security grpc postgres API temporal Kubernetes gitlab ci", Paths: []string{"a.go", "b.go"}, Imports: []string{"sync", "sync", "github.com/jackc/pgx/v5"}}
 	want := r.Select("author", s)
-	if len(want) != 8 || want[3].Source != "import" || want[4].Name != "postgresql" || want[5].Name != "go" {
+	layers := map[string]int{}
+	seen := map[string]bool{}
+	for _, m := range want {
+		if seen[m.Name] {
+			t.Fatalf("duplicate %s", m.Name)
+		}
+		seen[m.Name] = true
+		layers[m.Layer]++
+	}
+	if layers["core"] != 5 || layers["domain"] != 5 || layers["event"] != 6 || want[11].Source != "import" || want[12].Name != "postgresql" || want[13].Name != "go" {
 		t.Fatal(want)
 	}
 	for range 100 {
@@ -173,5 +196,31 @@ func TestExternalTopics(t *testing.T) {
 		if _, err = LoadTopics(dir, map[string]contract.SkillTopic{name: bad}); err == nil {
 			t.Errorf("accepted %s", name)
 		}
+	}
+}
+
+func TestPreflightUsesOnlyNamedAndChangedFiles(t *testing.T) {
+	dir := t.TempDir()
+	put(t, dir, "go.mod", "module x\nrequire k8s.io/api v1.0.0")
+	put(t, dir, "internal/worker.go", "package worker\nimport \"go.temporal.io/sdk/workflow\"\nfunc f(){ go work() }")
+	put(t, dir, "worker_test.go", "package worker\nfunc FuzzDecode(f *testing.F){}")
+	put(t, dir, "other.go", "package p\nimport \"os/signal\"")
+	if err := os.Symlink("other.go", filepath.Join(dir, "alias.go")); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Preflight(dir, "`./internal/worker.go:18` ../other.go /other.go alias.go head/internal/worker.go missing.go", []string{"worker_test.go"})
+	if err != nil || !s.GoModule || !s.Fuzz || !s.Concurrent || !slices.Equal(s.Paths, []string{"worker_test.go", "internal/worker.go"}) || !slices.Equal(s.Imports, []string{"go.temporal.io/sdk/workflow"}) {
+		t.Fatalf("%+v %v", s, err)
+	}
+	got := strings.Join(names(registry(t).Select("author", s)), " ")
+	if !strings.HasSuffix(got, "go_concurrency go_fuzzing temporal temporal_replay go") {
+		t.Fatal(got)
+	}
+}
+
+func TestFrozenRegistryOmitsUnavailableSkills(t *testing.T) {
+	r := Registry{"author": "role", "go": "topic"}
+	if got := strings.Join(names(r.Select("author", Signals{Bugfix: true, GitLab: true, Paths: []string{"go.mod"}})), " "); got != "author go" {
+		t.Fatal(got)
 	}
 }

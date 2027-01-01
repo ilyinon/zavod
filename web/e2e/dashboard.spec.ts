@@ -15,6 +15,10 @@ test("real controller, plan approval, graph and verified local result", async ({
   await page.getByRole("button", { name: "Новый запуск" }).click();
   const create = page.getByRole("dialog");
   await expect(create.getByRole("combobox", { name: "Режим ревью" })).toHaveValue("strict");
+  const bugfix = create.getByRole("checkbox", { name: /Исправление ошибки/ });
+  await expect(bugfix).not.toBeChecked();
+  await bugfix.check();
+  await expect(bugfix).toBeChecked();
   await create.getByRole("button", { name: "Закрыть" }).click();
 
   const detailsToggle = page.getByRole("button", { name: "Детали", exact: true });
@@ -52,10 +56,21 @@ test("real controller, plan approval, graph and verified local result", async ({
   await expect(
     page.locator(".heading-row").getByText("Проверено локально"),
   ).toBeVisible();
+  await detailsToggle.click();
+  await metrics.click();
+  await expect(page.getByText(/Раунды ревью плана 1 · кода 1 · Файлов 1 · \+1 −0/)).toBeVisible();
+  await metrics.click();
+  await detailsToggle.click();
   await page.getByRole("tab", { name: "Ревью", exact: true }).click();
   await expect(page.locator("tbody tr")).toHaveCount(8);
   await page.getByRole("tab", { name: "Логи", exact: true }).click();
-  await expect(page.getByLabel("Вывод работы")).toBeVisible();
+  const logs = page.getByLabel("Вывод работы");
+  const logSelect = page.getByRole("combobox", { name: "Работа" });
+  await expect(logSelect.locator("option:checked")).toHaveText(/^Черновик описания MR/);
+  await expect(logs).toContainText("результат не подтверждён");
+  const trace = logSelect.getByRole("option", { name: /^Скиллы · Автор/ });
+  await logSelect.selectOption({ label: (await trace.innerText()).trim() });
+  await expect(logs).toContainText("ponytail");
   await page.getByRole("tab", { name: "Граф", exact: true }).click();
   await expect(page.getByLabel("Лимиты запуска, использовано из лимита")).toBeVisible();
   const stages = page.getByRole("list", { name: "Этапы запуска" });

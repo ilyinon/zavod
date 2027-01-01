@@ -110,7 +110,11 @@ func fakeCodex() {
 import "testing"
 func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EXPECTED bad value")}}`}
 	case "planner":
-		result = map[string]any{"plan_markdown": "Добавить implemented.txt и проверить его содержимое.", "blockers": []string{}}
+		plan := "Добавить implemented.txt и проверить его содержимое."
+		if strings.Contains(string(prompt), "fixture_plan_path") {
+			plan += " Проверить internal/worker.go."
+		}
+		result = map[string]any{"plan_markdown": plan, "blockers": []string{}}
 	case "author":
 		if probeCase {
 			src := "package sample\nfunc Value()int{return 0}\n"
@@ -839,5 +843,101 @@ func TestReviewModes(t *testing.T) {
 				t.Fatal("strict run finished with open findings")
 			}
 		})
+	}
+}
+
+func TestPlanRoutesAuthorBeforeFirstEdit(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc := control.New(ctx, db)
+	defer svc.Shutdown()
+	project := repo(t)
+	if err := os.Mkdir(filepath.Join(project, "internal"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	src := "package worker\nimport _ \"go.temporal.io/sdk/workflow\"\nfunc f(){go f()}\n"
+	if err := os.WriteFile(filepath.Join(project, "internal/worker.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "internal/worker.go"}, {"-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "fixture"}} {
+		if _, err := workspace.Git(ctx, project, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := profile(t)
+	p.GitLab = &contract.GitLab{BaseURL: "https://fixture.example.org", ProjectID: 42, TargetBranch: "main", PipelineKind: "branch", TargetPolicy: "require_same_target", RequiredJobs: []string{"unit"}, AuthEnv: "ZAVOD_GITLAB_TOKEN"}
+	res, err := svc.Create(ctx, contract.CreateRun{OperationID: contract.ID(), Key: "TEST-1", Repo: project, Base: "main", Task: "fixture_plan_path add implemented.txt", Profile: p, Bugfix: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Engine.Execute(ctx, res.RunID)
+	r, err := db.Get(ctx, res.RunID)
+	if err != nil || r.Status != "verified_local" || !r.Bugfix {
+		t.Fatalf("%v %s %+v", err, r.Status, r.Stop)
+	}
+	m, err := db.Metrics(ctx, r.ID)
+	if err != nil || m.CodeRounds != 1 || m.PlanRounds != 1 || m.Diff == nil || m.Diff.SHA != r.CandidateSHA || m.Diff.Files != 1 || m.Diff.Additions != 1 || m.Diff.Deletions != 0 {
+		t.Fatalf("%v %+v %+v", err, m, m.Diff)
+	}
+	arts, err := db.Artifacts(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, a := range arts {
+		if a.Kind != "skill_selection" && a.Kind != "mr_description" {
+			continue
+		}
+		_, data, err := db.Artifact(ctx, a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Kind == "mr_description" {
+			for _, part := range []string{r.CandidateSHA, "Реализовано", "(file)", "результат не подтверждён"} {
+				if !strings.Contains(string(data), part) {
+					t.Fatal(string(data))
+				}
+			}
+			seen[a.Kind] = true
+			continue
+		}
+		var trace struct {
+			Role   string
+			Skills []review.Selection
+		}
+		if err := json.Unmarshal(data, &trace); err != nil {
+			t.Fatal(err)
+		}
+		if trace.Role != "author" && trace.Role != "planner" {
+			continue
+		}
+		seen[trace.Role] = true
+		layers := map[string]string{}
+		for _, skill := range trace.Skills {
+			layers[skill.Name] = skill.Layer
+		}
+		if layers["ponytail"] != "core" || layers["impact_analysis"] != "core" || layers["regression_first"] != "event" {
+			t.Fatal(layers)
+		}
+		if trace.Role == "planner" && layers["temporal_replay"] != "" {
+			t.Fatal(layers)
+		}
+		if trace.Role == "author" {
+			if layers["mr_description"] != "event" {
+				t.Fatal(layers)
+			}
+			for _, name := range []string{"temporal", "go", "temporal_replay", "go_concurrency"} {
+				if layers[name] != "domain" {
+					t.Fatal(layers)
+				}
+			}
+		}
+	}
+	if len(seen) != 3 {
+		t.Fatal(seen)
 	}
 }

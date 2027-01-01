@@ -150,7 +150,7 @@ func TestFeedbackReopensOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rt.calls != 3 || after.Status != "queued" || after.Phase != "implement" || len(after.Notes) != 1 || !strings.Contains(after.Feedback, "nil input") || after.Publication.Ready || len(after.Gates) != 1 || after.Publication.MRIID != 11 {
+	if rt.calls != 3 || after.Status != "queued" || after.Phase != "implement" || after.FeedbackSource != "mr_feedback" || len(after.Notes) != 1 || !strings.Contains(after.Feedback, "nil input") || after.Publication.Ready || len(after.Gates) != 1 || after.Publication.MRIID != 11 {
 		t.Fatalf("invalid feedback transition: %+v", after)
 	}
 }

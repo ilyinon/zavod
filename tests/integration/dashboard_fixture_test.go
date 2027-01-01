@@ -58,6 +58,7 @@ func serveDashboardFixture() error {
 	profile.Connections["codex-main"] = contract.Connection{Provider: "codex", Binary: binary, MaxConcurrency: 2}
 	profile.Checks.Required = []contract.Command{{ID: "file", Argv: []string{"sh", "-c", "test -f implemented.txt"}}}
 	profile.HumanValidatePlan = true
+	profile.GitLab = &contract.GitLab{BaseURL: "https://fixture.example.org", ProjectID: 42, TargetBranch: "main", PipelineKind: "branch", TargetPolicy: "require_same_target", RequiredJobs: []string{"unit"}, AuthEnv: "ZAVOD_GITLAB_TOKEN"}
 	database, err := store.Open(filepath.Join(dir, "data"))
 	if err != nil {
 		return err
