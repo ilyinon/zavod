@@ -2,6 +2,7 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,14 +32,30 @@ type Client struct {
 var issueKey = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*-[1-9][0-9]*$`)
 
 func (c Client) get(ctx context.Context, path string, out any) error {
+	return c.request(ctx, path, nil, out)
+}
+func (c Client) request(ctx context.Context, path string, payload any, out any) error {
 	ep := c.Endpoint
 	token := os.Getenv(ep.TokenEnv)
 	if token == "" {
 		return fmt.Errorf("missing %s", ep.TokenEnv)
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(ep.URL, "/")+path, nil)
+	method := "GET"
+	var body io.Reader
+	if payload != nil {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		method = "POST"
+		body = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(ep.URL, "/")+path, body)
 	if err != nil {
 		return err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	if ep.Edition == "cloud" {
 		email := os.Getenv(ep.EmailEnv)
@@ -54,6 +72,10 @@ func (c Client) get(ctx context.Context, path string, out any) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 429 {
+		wait, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+		return &Throttled{time.Duration(min(86400, max(1, wait))) * time.Second}
+	}
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("source HTTP %d", resp.StatusCode)
 	}

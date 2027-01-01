@@ -49,6 +49,8 @@ func Open(dir string) (*Store, error) {
 	_, err = db.Exec(`
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS runs_status ON runs(json_extract(CAST(data AS TEXT), '$.status'));
+CREATE TABLE IF NOT EXISTS issue_claims(source_id TEXT NOT NULL,issue_id TEXT NOT NULL,generation INTEGER NOT NULL,run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),day TEXT NOT NULL,PRIMARY KEY(source_id,issue_id,generation));
+CREATE INDEX IF NOT EXISTS issue_claims_day ON issue_claims(day);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), logical_key TEXT NOT NULL, data BLOB NOT NULL, UNIQUE(run_id,logical_key));
 CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id), status TEXT NOT NULL, data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS attempts_job ON attempts(job_id);
@@ -208,6 +210,9 @@ func saveReceipt(ctx context.Context, tx *sql.Tx, id, digest string, result cont
 	return err
 }
 func (s *Store) Create(ctx context.Context, r contract.Run, operationID, digest string, artifacts []contract.Artifact) (contract.Receipt, error) {
+	return s.CreateWithClaim(ctx, r, operationID, digest, artifacts, nil)
+}
+func (s *Store) CreateWithClaim(ctx context.Context, r contract.Run, operationID, digest string, artifacts []contract.Artifact, claim *Claim) (contract.Receipt, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return contract.Receipt{}, err
@@ -220,8 +225,19 @@ func (s *Store) Create(ctx context.Context, r contract.Run, operationID, digest 
 	if old != nil {
 		return *old, nil
 	}
+	if claim != nil {
+		if err := checkClaim(ctx, tx, *claim); err != nil {
+			return contract.Receipt{}, err
+		}
+		r.Scheduled = true
+	}
 	if err = writeRun(ctx, tx, &r, "run.created"); err != nil {
 		return contract.Receipt{}, err
+	}
+	if claim != nil {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO issue_claims(source_id,issue_id,generation,run_id,day) VALUES(?,?,?,?,date('now'))", claim.Source, claim.Issue, claim.Generation, r.ID); err != nil {
+			return contract.Receipt{}, err
+		}
 	}
 	for _, a := range artifacts {
 		if err = register(ctx, tx, a); err != nil {

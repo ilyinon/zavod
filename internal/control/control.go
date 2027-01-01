@@ -35,6 +35,7 @@ type Service struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	MaxRuns int
+	Intake  *Intake
 }
 
 func New(ctx context.Context, s *store.Store) *Service {
@@ -528,9 +529,12 @@ func (s *Service) CreateBatch(ctx context.Context, input contract.BatchRequest) 
 	return result, err
 }
 func (s *Service) Loop() {
-	done := make(chan struct{})
-	go func() { defer close(done); s.watchFeedback() }()
-	defer func() { <-done }()
+	var background sync.WaitGroup
+	background.Go(s.watchFeedback)
+	if s.Intake != nil {
+		background.Go(s.pollIntake)
+	}
+	defer background.Wait()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -579,6 +583,20 @@ func (s *Service) schedule() {
 		}
 		if len(s.active) >= s.MaxRuns {
 			return
+		}
+		if r.Scheduled {
+			if s.Intake == nil || s.paused() {
+				continue
+			}
+			count := 0
+			for _, a := range s.active {
+				if a.run.Scheduled {
+					count++
+				}
+			}
+			if count >= s.Intake.MaxActive {
+				continue
+			}
 		}
 		if r.BatchID != "" {
 			count := 0
