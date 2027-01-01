@@ -269,6 +269,7 @@ type Run struct {
 	AuthorArtifact        string                `json:"author_artifact,omitempty"`
 	RecheckPlan           bool                  `json:"recheck_plan,omitempty"`
 	Documents             []Document            `json:"documents,omitempty"`
+	FeedbackRounds        int                   `json:"feedback_rounds,omitempty"`
 	Notes                 []Note                `json:"review_notes,omitempty"`
 	NextPoll              int64                 `json:"next_poll_at_ms,omitempty"`
 	Backoff               int                   `json:"ci_backoff_seconds,omitempty"`

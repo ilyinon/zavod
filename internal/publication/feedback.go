@@ -3,9 +3,11 @@ package publication
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"reviewloop/internal/contract"
 	"reviewloop/internal/process"
@@ -16,6 +18,8 @@ type discussion struct {
 	ID    string
 	Notes []struct {
 		ID                           int
+		Created                      string `json:"created_at"`
+		Updated                      string `json:"updated_at"`
 		Body                         string
 		System, Resolved, Resolvable bool
 		Author                       struct {
@@ -23,12 +27,39 @@ type discussion struct {
 			Bot bool
 		}
 		Position *struct {
-			SHA string `json:"head_sha"`
+			SHA     string `json:"head_sha"`
+			Path    string `json:"new_path"`
+			Line    int    `json:"new_line"`
+			OldPath string `json:"old_path"`
+			OldLine int    `json:"old_line"`
 		}
 	}
 }
 
-// Feedback accepts only explicit commands bound to the current source SHA.
+var unsafeRequest = regexp.MustCompile(`(?i)(ignore .*instructions|credential|secret|token|password|парол|токен|секрет|инструкц|curl |https?://|deploy|депло|доступ|добавим|новый api|new (feature|api)|merge |publish|объедини|отправь)`)
+var repairRequest = regexp.MustCompile(`(?i)^(please |пожалуйста,? )?(fix |handle |add (a |the )?(test|guard)|rename |extract |remove |исправ|поправ|добавь (тест|провер|обработ)|вынеси |переименуй |убери |здесь возможна гонка|возможна гонка|data race|race condition)`)
+
+func classify(text string) string {
+	v := strings.ToLower(strings.TrimSpace(text))
+	switch strings.TrimRight(v, "!. ") {
+	case "lgtm", "ок", "окей", "ok", "спасибо", "approved", "thanks", "👍":
+		return ""
+	}
+	if unsafeRequest.MatchString(v) {
+		return "scope"
+	}
+	if strings.Contains(v, "?") {
+		return "question"
+	}
+	if repairRequest.MatchString(v) {
+		return "repair"
+	}
+	return "review"
+}
+
+// Only an authorized current command or a narrow, current repair request
+// can reopen a run. Ambiguous comments go to manual review.
+
 func (c *Client) Feedback(ctx context.Context, r contract.Run) ([]contract.Note, error) {
 	p, g := r.Publication, r.Profile.GitLab
 	if p == nil || g == nil || len(g.ReviewerIDs) == 0 || r.CandidateSHA == "" || p.CandidateSHA != r.CandidateSHA {
@@ -50,11 +81,14 @@ func (c *Client) Feedback(ctx context.Context, r contract.Run) ([]contract.Note,
 	}
 	seen := map[string]bool{}
 	key := func(n contract.Note) string {
-		return contract.Digest([]any{n.Project, n.MR, n.Discussion, n.ID, n.Hash, n.SHA})
+		return contract.Digest([]any{n.Project, n.MR, n.Discussion, n.ID, n.Hash})
 	}
 	for _, n := range r.Notes {
 		seen[key(n)] = true
 	}
+	policy := g.Feedback
+	deliveredAt, _ := time.Parse(time.RFC3339Nano, p.ObservedAt)
+	var latest time.Time
 	var notes []contract.Note
 	for _, d := range threads {
 		if d.ID == "" || len(d.Notes) == 0 || d.Notes[0].Resolved {
@@ -67,19 +101,58 @@ func (c *Client) Feedback(ctx context.Context, r contract.Run) ([]contract.Note,
 			if n.Position != nil && n.Position.SHA != sha {
 				continue
 			}
-			text, ok := strings.CutPrefix(n.Body, "/zavod fix "+sha+" ")
-			if !ok || strings.TrimSpace(text) == "" {
+			text, explicit := strings.CutPrefix(n.Body, "/zavod fix "+sha+" ")
+			if strings.TrimSpace(text) == "" {
 				continue
 			}
-			if len(text) > 8192 || len(notes) >= 16 {
-				return nil, fmt.Errorf("review feedback exceeds limit")
+			category := "command"
+			created, _ := time.Parse(time.RFC3339Nano, n.Created)
+			updated, _ := time.Parse(time.RFC3339Nano, n.Updated)
+			if created.After(updated) {
+				updated = created
 			}
-			entry := contract.Note{Project: g.ProjectID, MR: p.MRIID, Discussion: d.ID, ID: n.ID, Author: n.Author.ID, Hash: contract.Hash([]byte(n.Body)), SHA: sha, Text: process.Redact(text, workspace.Secrets(r.Profile))}
+			suggestion := policy.Mode == "suggest"
+			if !explicit {
+				if policy.Mode != "trusted" && policy.Mode != "suggest" || strings.HasPrefix(strings.TrimSpace(text), "/") {
+					continue
+				}
+				category = classify(text)
+				if category == "" {
+					continue
+				}
+				suggestion = suggestion || category != "repair"
+				// Never promote historical, unpositioned notes when the branch advances.
+				if n.Position == nil {
+					if deliveredAt.IsZero() || created.IsZero() || created.Before(deliveredAt) {
+						suggestion = true
+					}
+				}
+			}
+			entry := contract.Note{Category: category, Suggestion: suggestion, Project: g.ProjectID, MR: p.MRIID, Discussion: d.ID, ID: n.ID, Author: n.Author.ID, Hash: contract.Hash([]byte(n.Body)), SHA: sha, Text: process.Redact(text, workspace.Secrets(r.Profile))}
 			if !seen[key(entry)] {
+				if len(text) > 8192 || len(notes) >= 16 {
+					return nil, fmt.Errorf("review feedback exceeds limit")
+				}
+				if n.Position != nil {
+					entry.Path, entry.Line = n.Position.Path, n.Position.Line
+					if entry.Path == "" {
+						entry.Path, entry.Line = n.Position.OldPath, n.Position.OldLine
+					}
+				}
+				if !suggestion && updated.After(latest) {
+					latest = updated
+				}
 				notes = append(notes, entry)
 				seen[key(entry)] = true
 			}
 		}
+	}
+	delay := policy.Debounce
+	if delay == 0 && policy.Mode == "trusted" {
+		delay = 120
+	}
+	if delay > 0 && !latest.IsZero() && time.Since(latest) < time.Duration(delay)*time.Second {
+		return nil, contract.Fail("no_feedback", "Waiting for review batch")
 	}
 	if len(notes) == 0 {
 		return nil, contract.Fail("no_feedback", "No new authorized feedback for this SHA")

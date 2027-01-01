@@ -250,6 +250,7 @@ func (r Registry) Select(role string, s Signals) []Selection {
 	if role == "author" {
 		if s.MRFeedback {
 			event("receiving_code_review", "mr_feedback")
+			event("review_feedback_triage", "mr_feedback")
 		}
 		if s.GitLab {
 			event("mr_description", "gitlab_project")

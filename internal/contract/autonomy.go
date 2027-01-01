@@ -49,6 +49,10 @@ type Criterion struct {
 	Manual   bool   `json:"manual,omitempty"`
 }
 type Note struct {
+	Category   string `json:"category,omitempty"`
+	Suggestion bool   `json:"suggestion,omitempty"`
+	Path       string `json:"path,omitempty"`
+	Line       int    `json:"line,omitempty"`
 	Project    int    `json:"project_id"`
 	MR         int    `json:"mr_iid"`
 	Discussion string `json:"discussion_id"`
@@ -150,6 +154,19 @@ func (p Profile) validateAutonomy() error {
 		return fmt.Errorf("invalid execution limits")
 	}
 	if p.GitLab != nil {
+		f := p.GitLab.Feedback
+		switch f.Mode {
+		case "", "commands":
+		case "trusted", "suggest":
+			if len(p.GitLab.ReviewerIDs) == 0 {
+				return fmt.Errorf("feedback needs reviewer_ids")
+			}
+		default:
+			return fmt.Errorf("invalid feedback mode")
+		}
+		if f.MaxRepairs < 0 || f.MaxRepairs > 20 || f.Debounce < 0 || f.Debounce > 3600 {
+			return fmt.Errorf("invalid feedback limits")
+		}
 		if n := p.GitLab.WatchSeconds; n != 0 && (n < 15 || n > 86400 || len(p.GitLab.ReviewerIDs) == 0) {
 			return fmt.Errorf("watch_seconds requires reviewer_ids and 15..86400 seconds")
 		}

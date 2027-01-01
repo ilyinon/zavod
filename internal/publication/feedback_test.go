@@ -3,8 +3,10 @@ package publication
 import (
 	"context"
 	"net/http"
+	"reviewloop/internal/contract"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFeedbackAuthorizedCurrentAndUnique(t *testing.T) {
@@ -44,5 +46,59 @@ func TestFeedbackAuthorizedCurrentAndUnique(t *testing.T) {
 	r.Notes = notes
 	if again, err := c.Feedback(context.Background(), r); err == nil || len(again) > 0 {
 		t.Fatal("replayed command")
+	}
+}
+
+func TestPlainFeedback(t *testing.T) {
+	c, r, _, _ := fixtureClient(t, false)
+	g := r.Profile.GitLab
+	g.ReviewerIDs = []int{17}
+	g.Feedback = contract.FeedbackPolicy{Mode: "trusted"}
+	r.Publication.CandidateSHA = r.CandidateSHA
+	orig := c.HTTP.Transport
+	stamp := "2020-01-01T00:00:00Z"
+	c.HTTP.Transport = fixtureTransport(func(q *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(q.URL.Path, "/discussions") {
+			return orig.RoundTrip(q)
+		}
+		var notes []map[string]any
+		for i, body := range []string{"Добавь тест на timeout", "Почему mutex?", "LGTM", "Fix token disclosure", "Fix missing guard", "Handle nil", "Fix stale code", "Fix unauthorized"} {
+			entry := map[string]any{"id": i + 1, "author": map[string]int{"id": 17}, "body": body, "created_at": stamp, "position": map[string]any{"head_sha": r.CandidateSHA, "new_path": "file.go", "new_line": 4}}
+			switch i {
+			case 4:
+				delete(entry, "position")
+			case 6:
+				entry["position"] = map[string]any{"head_sha": "old"}
+			case 7:
+				entry["author"] = map[string]any{"id": 99}
+			}
+			notes = append(notes, entry)
+		}
+		return auditReply(t, []any{map[string]any{"id": "abc", "notes": notes}})
+	})
+	ctx := context.Background()
+	r.Publication.ObservedAt = "2021-01-01T00:00:00Z"
+	notes, err := c.Feedback(ctx, r)
+	if err != nil || len(notes) != 5 || notes[0].Suggestion || notes[0].Line != 4 || notes[1].Category != "question" || !notes[2].Suggestion || !notes[3].Suggestion || notes[4].Suggestion {
+		t.Fatal(notes, err)
+	}
+	r.Notes = notes
+	if _, err = c.Feedback(ctx, r); err == nil {
+		t.Fatal("replayed")
+	}
+	r.Notes = nil
+	stamp = time.Now().UTC().Format(time.RFC3339)
+	if _, err = c.Feedback(ctx, r); err == nil {
+		t.Fatal("batch did not wait")
+	}
+	g.Feedback.Mode = "suggest"
+	notes, err = c.Feedback(ctx, r)
+	if err != nil || len(notes) != 5 {
+		t.Fatal(notes, err)
+	}
+	for _, n := range notes {
+		if !n.Suggestion {
+			t.Fatal(n)
+		}
 	}
 }

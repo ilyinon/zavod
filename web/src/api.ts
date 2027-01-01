@@ -32,6 +32,7 @@ export type Decision = {
 };
 export type ReviewMode = "strict" | "standard";
 export type Run = {
+  review_notes?: { note_id: number; text: string; suggestion?: boolean; category?: string; head_sha: string }[];
   id: string;
   key: string;
   repo: string;

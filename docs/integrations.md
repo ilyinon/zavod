@@ -27,3 +27,15 @@ Each selected custom field is mandatory. Map it to an unconditional required che
 Set `sources.related` to true to load the parent, subtasks and directional issue links one hop from the primary ticket. Use `max_related` (1–8, default 8), `related_projects` (additional project keys, empty by default) and `blocked_by` (inward or outward labels, default ["is blocked by"]). Configure localized labels explicitly. Unfinished blockers stop import. Other issues provide context only. Confluence discovery includes their descriptions.
 
 The controller compares issue content and relationships, ignoring timestamp-only changes on enriched Jira records. Legacy profiles retain strict timestamps. Page versions still count. With refresh_sources the controller rebuilds the source set and preserves operator clarifications. Read-only roles can inspect long optional documents in their temporary artifacts folder. The author receives those documents inline. Inputs remain untrusted.
+
+## Merge request feedback
+
+Inside `gitlab` configure `reviewer_ids`, optional `watch_seconds` and the following object.
+
+```json
+{"feedback":{"mode":"suggest","debounce_seconds":120,"max_repair_rounds":4}}
+```
+
+Default commands mode requires the explicit SHA command. Suggest mode records feedback in review_notes and shows suggestions in the delivery panel without reopening the run, even for explicit commands. Trusted mode accepts authorized commands and narrowly recognized English or Russian repair requests. Use trusted mode only with reviewers permitted to trigger code changes. The classifier is heuristic. Questions, scope changes and ambiguous requests require manual review. No reply or resolution is posted.
+
+Inline notes require the current head. An ordinary unpositioned request must have been created since the last delivered observation, otherwise it is advisory. Resolved threads, bot notes, stale positions and acknowledgements are ignored. New actionable notes are batched after the quiet period (trusted default 120 seconds). Each authorized note version is recorded once. Trusted mode defaults to four repair rounds. Further requests become suggestions. Use a new explicit command to clarify an ambiguous note.

@@ -118,7 +118,13 @@ type JobScope struct {
 	BridgePath []string `json:"bridge_path"`
 	Name       string   `json:"name,omitempty"`
 }
+type FeedbackPolicy struct {
+	Mode       string `json:"mode"`
+	Debounce   int    `json:"debounce_seconds,omitempty"`
+	MaxRepairs int    `json:"max_repair_rounds,omitempty"`
+}
 type GitLab struct {
+	Feedback     FeedbackPolicy      `json:"feedback,omitempty"`
 	WatchSeconds int                 `json:"watch_seconds,omitempty"`
 	SyncTarget   bool                `json:"sync_target,omitempty"`
 	ReviewerIDs  []int               `json:"reviewer_ids,omitempty"`
