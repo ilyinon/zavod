@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -43,5 +44,57 @@ func TestCloudLookupAndOwnComment(t *testing.T) {
 	comments, err := c.comments(context.Background(), "A-1", 1)
 	if err != nil || !strings.Contains(comments, "existing user requirement") || strings.Contains(comments, clarificationPrefix) {
 		t.Fatal(comments, err)
+	}
+}
+
+func TestQuotedClarificationChangesRequirements(t *testing.T) {
+	t.Setenv("JT", "jira-read-only")
+	s := contract.Sources{Jira: contract.Endpoint{URL: "https://jira.example", TokenEnv: "JT", Edition: "dc"}, Comments: true}
+	withReply := false
+	tr := transport(func(q *http.Request) (*http.Response, error) {
+		marker := clarificationPrefix + "0bb22f6d-286e-4345-b0a7-75cf05995af0:abc]"
+		if strings.HasSuffix(q.URL.Path, "/comment") {
+			list := []map[string]string{{"id": "12", "body": marker}}
+			if withReply {
+				list = append([]map[string]string{{"id": "13", "body": "> " + marker + "\nAnswer from reviewer: Please enforce retries <= 3"}}, list...)
+			}
+			b, _ := json.Marshal(map[string]any{"startAt": 0, "total": len(list), "comments": list})
+			return reply(string(b))
+		}
+		updated := "previous"
+		if withReply {
+			updated = "current"
+		}
+		return reply(`{"key":"A-1","id":"11","fields":{"updated":"` + updated + `","summary":"Add retries"}}`)
+	})
+	docs, err := loadContext(context.Background(), s, tr, "A-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withReply = true
+	after, err := loadContext(context.Background(), s, tr, "A-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(docs[0].Body, clarificationPrefix) {
+		t.Fatal("own marker imported")
+	}
+	if !strings.Contains(after[0].Body, "retries <= 3") || SameContent(docs, after) {
+		t.Error("user reply lost")
+	}
+}
+
+func TestCloudClarificationMustBeStandalone(t *testing.T) {
+	marker := clarificationPrefix + "abc:123]"
+	paragraph := func(s string) any {
+		return map[string]any{"type": "paragraph", "content": []any{map[string]any{"type": "text", "text": s}}}
+	}
+	doc := map[string]any{"type": "doc", "content": []any{paragraph(marker)}}
+	if clarificationMarker(doc) != marker {
+		t.Fatal("standalone ADF marker missed")
+	}
+	doc["content"] = []any{paragraph(marker), paragraph("Keep three retries")}
+	if clarificationMarker(doc) != "" {
+		t.Fatal("quoted ADF response skipped")
 	}
 }

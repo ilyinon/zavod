@@ -22,8 +22,9 @@ import (
 )
 
 type Client struct {
-	Store *store.Store
-	HTTP  *http.Client
+	BeforeReady func(context.Context, contract.Run) error
+	Store       *store.Store
+	HTTP        *http.Client
 }
 
 func New(s *store.Store) *Client {
@@ -380,29 +381,41 @@ func (c *Client) ConfirmDelivery(ctx context.Context, r contract.Run) error {
 	if err == nil {
 		return nil
 	}
+	return c.withholdDelivery(ctx, r, err)
+}
+
+// Revoke provisional evidence and compensate even if verification timed out.
+func (c *Client) withholdDelivery(ctx context.Context, r contract.Run, cause error) error {
+	p := r.Publication
 	p.Ready = false
-	p.StaleReason = err.Error()
-	if saveErr := c.save(ctx, r.ID, p); saveErr != nil {
-		return saveErr
-	}
+	p.StaleReason = cause.Error()
 	if p.MRIID != 0 {
-		return c.restoreDraft(ctx, r, err)
+		cause = c.restoreDraft(ctx, r, cause)
 	}
-	return err
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := c.save(cleanup, r.ID, p); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
 }
 
 // Delivery can be followed by an external merge. Never infer that from a
 // vanished source branch or from the local delivery gate alone.
-func (c *Client) CheckMerge(ctx context.Context, r contract.Run) (string, error) {
+func (c *Client) CheckMerge(ctx context.Context, r contract.Run) (MR, error) {
 	p, g := r.Publication, r.Profile.GitLab
 	var mr MR
 	if err := c.request(ctx, g, "GET", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), nil, &mr); err != nil {
-		return "", err
+		return MR{}, err
 	}
 	if mr.ProjectID != g.ProjectID || mr.SourceProjectID != g.ProjectID || mr.TargetProjectID != g.ProjectID || mr.IID != p.MRIID || mr.Author.ID != p.UserID || mr.Source != r.Branch || mr.Target != g.TargetBranch || mr.SHA != r.CandidateSHA || mr.URL != p.MRURL {
-		return "", contract.Fail("evidence_stale", "MR identity changed")
+		return MR{}, contract.Fail("evidence_stale", "MR identity changed")
 	}
-	return mr.State, nil
+	return mr, nil
+}
+
+func (mr MR) Reviewable() bool {
+	return mr.State == "opened" && !mr.Draft && mergeAllowed(mr.MergeStatus)
 }
 func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool, error) {
 	return c.observe(ctx, r, ready, true)

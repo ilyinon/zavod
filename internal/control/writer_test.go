@@ -43,6 +43,7 @@ func TestJiraOutbox(t *testing.T) {
 	status := 1
 	posts := 0
 	state := "opened"
+	draft, changeDuringLookup := false, false
 	links := []any{}
 	comments := []any{}
 	old := http.DefaultTransport
@@ -56,7 +57,7 @@ func TestJiraOutbox(t *testing.T) {
 			if q.Method != "GET" || q.Header.Get("PRIVATE-TOKEN") != "gl" {
 				t.Fatal(q.URL)
 			}
-			return response(map[string]any{"iid": 7, "author": map[string]int{"id": 5}, "source_project_id": 4, "target_project_id": 4, "project_id": 4, "source_branch": "feature", "target_branch": "main", "state": state, "sha": "sha", "web_url": "https://gitlab.example/mr/7"})
+			return response(map[string]any{"iid": 7, "author": map[string]int{"id": 5}, "source_project_id": 4, "target_project_id": 4, "project_id": 4, "source_branch": "feature", "target_branch": "main", "draft": draft, "detailed_merge_status": map[bool]string{true: "draft_status", false: "mergeable"}[draft], "state": state, "sha": "sha", "web_url": "https://gitlab.example/mr/7"})
 		}
 		if q.URL.Host != "jira.example" || q.Header.Get("Authorization") != "Bearer write-only" {
 			t.Fatal(q.URL)
@@ -87,6 +88,9 @@ func TestJiraOutbox(t *testing.T) {
 		case "/rest/api/2/issue/A-1":
 			return response(map[string]any{"key": "A-1", "id": "42", "fields": map[string]any{"status": map[string]string{"id": fmt.Sprint(status)}}})
 		case "/rest/api/2/issue/42/transitions":
+			if changeDuringLookup {
+				draft = true
+			}
 			return response(map[string]any{"transitions": []any{map[string]any{"id": fmt.Sprint(status + 10), "to": map[string]string{"id": fmt.Sprint(status + 1)}}}})
 		case "/rest/api/2/issue/42/remotelink":
 			return response(links)
@@ -101,7 +105,7 @@ func TestJiraOutbox(t *testing.T) {
 	if _, err = db.Create(ctx, r, contract.ID(), "create", nil); err != nil {
 		t.Fatal(err)
 	}
-	work := func(kind string) {
+	doWork := func(t *testing.T, kind string) {
 		t.Helper()
 		if _, err = db.DB.Exec("UPDATE jira_outbox SET next_at=0"); err != nil {
 			t.Fatal(err)
@@ -114,6 +118,7 @@ func TestJiraOutbox(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	work := func(kind string) { t.Helper(); doWork(t, kind) }
 	work("progress")
 	work("progress")
 	if status != 2 || posts != 1 {
@@ -158,6 +163,21 @@ func TestJiraOutbox(t *testing.T) {
 	if err = db.Update(ctx, r.ID, func(cur *contract.Run) error { cur.Status = "delivered"; cur.RefreshOnly = false; return nil }); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("draft_blocks_review", func(t *testing.T) {
+		before := posts
+		changeDuringLookup = true
+		doWork(t, "review")
+		if !draft {
+			t.Fatal("MR did not change during Jira lookup")
+		}
+		changeDuringLookup = false
+		doWork(t, "review")
+		rows, e := db.JiraStatus(ctx, r.ID)
+		if e != nil || rows[3].State != "pending" || rows[3].Failures != 0 || posts != before || status != 2 {
+			t.Fatalf("Review sent for Draft: %d %+v %v", status, rows, e)
+		}
+		draft = false
+	})
 	work("review")
 	work("review")
 	work("done")

@@ -96,7 +96,7 @@ func (c Client) comments(ctx context.Context, key string, limit int) (string, er
 				return "", fmt.Errorf("duplicate or missing comment ID")
 			}
 			seen[n.ID] = true
-			if strings.Contains(render(n.Body), clarificationPrefix) {
+			if clarificationMarker(n.Body) != "" {
 				start++
 				continue
 			}

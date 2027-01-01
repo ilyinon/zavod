@@ -35,7 +35,9 @@ type Engine struct {
 }
 
 func New(s *store.Store) *Engine {
-	return &Engine{Store: s, Provider: provider.New(), Publication: publication.New(s), Session: contract.ID()}
+	client := publication.New(s)
+	client.BeforeReady = checkSources
+	return &Engine{Store: s, Provider: provider.New(), Publication: client, Session: contract.ID()}
 }
 
 func (e *Engine) Execute(ctx context.Context, id string) {

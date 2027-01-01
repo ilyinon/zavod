@@ -125,7 +125,10 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 	}
 	if err != nil {
 		var failure *contract.Error
-		if errors.As(err, &failure) && failure.Code == "ci_failed" {
+		if errors.As(err, &failure) && failure.Code == "requirements_changed" {
+			return e.handleChangedRequirements(poll, r, err)
+		}
+		if failure != nil && failure.Code == "ci_failed" {
 			return e.update(ctx, r, func(cur *contract.Run) error {
 				signature := contract.Digest([]string{r.CandidateSHA, failure.Message})
 				if cur.LastCIFailure == signature {
@@ -158,7 +161,11 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 	}
 	if ready {
 		if verify {
-			return e.finishDelivery(ctx, r, "delivered")
+			err := e.finishDelivery(poll, r, "delivered")
+			if err != nil && ctx.Err() == nil && poll.Err() != nil {
+				return timeout
+			}
+			return err
 		}
 		return e.phase(ctx, r, "verify_delivery")
 	}
@@ -178,4 +185,19 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 		}
 		return nil
 	})
+}
+
+// An edited source can invalidate a delivery either before PUT or during
+// final confirmation. Only the opted-in refresh path may replace inputs.
+func (e *Engine) handleChangedRequirements(ctx context.Context, r contract.Run, cause error) error {
+	var failure *contract.Error
+	if !r.Profile.RefreshSources || !errors.As(cause, &failure) || failure.Code != "requirements_changed" {
+		return cause
+	}
+	changed, err := e.refreshInputs(ctx, r)
+	if err != nil || changed {
+		return err
+	}
+	// The input reverted between reads. Restart this verification phase.
+	return nil
 }

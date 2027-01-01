@@ -322,6 +322,13 @@ func (c *Client) confirmCI(ctx context.Context, r contract.Run, p *contract.Publ
 		if v.outcome != "passed" || !reflect.DeepEqual(v.evidence, p.Evidence) {
 			return contract.Fail("evidence_stale", "Required CI jobs changed during verification")
 		}
+		// Check requirements after the potentially long job graph read.
+		// The latest pipeline and Git refs are checked after this callback.
+		if c.BeforeReady != nil {
+			if err := c.BeforeReady(ctx, r); err != nil {
+				return err
+			}
+		}
 	}
 	latest, err := c.latestPipeline(ctx, r, p.MRIID, p.TargetSHA)
 	if err != nil {

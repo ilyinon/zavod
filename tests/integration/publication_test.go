@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
@@ -17,12 +18,17 @@ import (
 	"reviewloop/internal/contract"
 	"reviewloop/internal/control"
 	"reviewloop/internal/publication"
+	"reviewloop/internal/source"
 	"reviewloop/internal/store"
 	"reviewloop/internal/workspace"
 )
 
+type jiraReadTransport func(*http.Request) (*http.Response, error)
+
+func (f jiraReadTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
-	for _, tc := range []string{"missing_job", "closed", "deleted", "stale_list", "open", "stale_source", "stale_before", "noop", "draft_rejected", "replaced_ci", "missing_after_put", "partial_response"} {
+	for _, tc := range []string{"missing_job", "closed", "deleted", "stale_list", "open", "stale_source", "stale_before", "noop", "draft_rejected", "replaced_ci", "missing_after_put", "partial_response", "requirements", "requirements_after_put"} {
 		t.Run(tc, func(t *testing.T) { testRepublish(t, tc) })
 	}
 }
@@ -30,7 +36,7 @@ func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
 func testRepublish(t *testing.T, tc string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	source := repo(t)
+	checkout := repo(t)
 	remoteRoot := t.TempDir()
 	remote := filepath.Join(remoteRoot, "project.git")
 	if _, err := workspace.Git(ctx, remoteRoot, "init", "--bare", remote); err != nil {
@@ -39,10 +45,10 @@ func testRepublish(t *testing.T, tc string) {
 	if _, err := workspace.Git(ctx, remote, "config", "http.receivepack", "true"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := workspace.Git(ctx, source, "push", remote, "main"); err != nil {
+	if _, err := workspace.Git(ctx, checkout, "push", remote, "main"); err != nil {
 		t.Fatal(err)
 	}
-	execPath, err := workspace.Git(ctx, source, "--exec-path")
+	execPath, err := workspace.Git(ctx, checkout, "--exec-path")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,6 +68,7 @@ func testRepublish(t *testing.T, tc string) {
 	}
 	pipelineID := 25
 	currentCI := "success"
+	requirement := "Добавить implemented.txt"
 	var origin string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/git/") {
@@ -182,6 +189,9 @@ func testRepublish(t *testing.T, tc string) {
 			_ = json.NewEncoder(w).Encode(jobs)
 		case path == pipelinePath+"/bridges":
 			graphReads++
+			if tc == "requirements" && graphReads == 2 || tc == "requirements_after_put" && !mr.Draft {
+				requirement = "Добавить implemented.txt и обязательный missing.txt"
+			}
 			if tc == "replaced_ci" && !mr.Draft && pipelineID == 25 {
 				pipelineID = 26
 				currentCI = "failed"
@@ -215,7 +225,27 @@ func testRepublish(t *testing.T, tc string) {
 	}
 	defer s.Close()
 	svc := control.New(ctx, s)
-	receipt, err := svc.Create(ctx, contract.CreateRun{OperationID: contract.ID(), Key: "PUB-1", Repo: source, Base: "main", Task: "Добавить implemented.txt", Profile: p})
+	in := contract.CreateRun{OperationID: contract.ID(), Key: "PUB-1", Repo: checkout, Base: "main", Task: requirement, Profile: p}
+	if strings.HasPrefix(tc, "requirements") {
+		t.Setenv("FIX_JIRA", "my-test-jira-token")
+		orig := http.DefaultTransport
+		defer func() { http.DefaultTransport = orig }()
+		http.DefaultTransport = jiraReadTransport(func(q *http.Request) (*http.Response, error) {
+			if q.URL.Host != "jira.example" {
+				return orig.RoundTrip(q)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			b, _ := json.Marshal(map[string]any{"id": "11", "key": "PUB-1", "fields": map[string]string{"updated": requirement, "summary": requirement}})
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+		})
+		in.Profile.Sources = &contract.Sources{Jira: contract.Endpoint{Edition: "dc", URL: "https://jira.example", TokenEnv: "FIX_JIRA"}}
+		in.Documents, err = source.Load(ctx, *in.Profile.Sources, in.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	receipt, err := svc.Create(ctx, in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,6 +264,19 @@ func testRepublish(t *testing.T, tc string) {
 	a.Params.Reason = "read back lost response"
 	if _, err = svc.Action(ctx, local.ID, a); err != nil {
 		t.Fatal(err)
+	}
+	if strings.HasPrefix(tc, "requirements") {
+		halted := waitRun(t, ctx, s, local.ID, "attention_required")
+		mu.Lock()
+		defer mu.Unlock()
+		expectedWrites := 0
+		if tc == "requirements_after_put" {
+			expectedWrites = 1
+		}
+		if requirement == halted.Task || halted.Stop == nil || halted.Stop.Category != "requirements_changed" || halted.Publication.Ready || !mr.Draft || readyWrites != expectedWrites || halted.Gates["publication"].SHA != "" {
+			t.Fatalf("obsolete requirements accepted: %v draft=%t writes=%d stop=%+v", halted.Status, mr.Draft, readyWrites, halted.Stop)
+		}
+		return
 	}
 	if tc == "replaced_ci" || tc == "missing_after_put" {
 		halted := waitRun(t, ctx, s, local.ID, "attention_required")
