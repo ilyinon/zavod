@@ -1002,6 +1002,13 @@ function Inspector({
                   <h3>Решение арбитра</h3>
                   <p><strong>{label(decision.verdict)}</strong></p>
                   <p>{decision.evidence}</p>
+                  {decision.counterargument && <p>Контраргумент · {decision.counterargument}</p>}
+                  {decision.origin && <p>{label(decision.origin)} · {label(decision.severity ?? "")}</p>}
+                  {decision.refs?.map((ref, i) => <div key={i}><code>{ref.path}:{ref.line} {ref.symbol}</code></div>)}
+                  {decision.test_artifact_id && <details>
+                    <summary>Проверка регрессии</summary>
+                    <ArtifactView id={decision.test_artifact_id} />
+                  </details>}
                 </div>
               )}
             </div>
@@ -1057,7 +1064,7 @@ function Reviews({
             {jobs.data
               ?.filter(
                 (job) =>
-                  job.role.startsWith("review_") || job.role === "adjudicator",
+                  job.role.startsWith("review_") || job.role === "adjudicator" || job.role === "test_generator",
               )
               .map((job) => (
                 <tr key={job.id}>
@@ -1080,7 +1087,7 @@ function Reviews({
           key={finding.id}
           onClick={() => onSelect(finding.id)}
         >
-          <Badge status={finding.severity} />
+          <Badge status={run.decisions.find((item) => item.finding_id === finding.id)?.severity ?? finding.severity} />
           <span>{finding.title}<code>{finding.location}</code></span>
         </button>
       ))}

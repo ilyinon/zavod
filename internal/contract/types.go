@@ -84,7 +84,13 @@ type Gate struct {
 	Artifacts  []string `json:"artifact_ids"`
 	ObservedAt string   `json:"observed_at"`
 }
+type Ref struct {
+	Path   string `json:"path"`
+	Line   int    `json:"line"`
+	Symbol string `json:"symbol"`
+}
 type Finding struct {
+	Check        string `json:"check,omitempty"`
 	ID           string `json:"id,omitempty"`
 	Reviewer     string `json:"reviewer,omitempty"`
 	Title        string `json:"title"`
@@ -98,9 +104,15 @@ type Finding struct {
 	ScopeReason  string `json:"scope_reason"`
 }
 type Decision struct {
-	FindingID string `json:"finding_id"`
-	Verdict   string `json:"verdict"`
-	Evidence  string `json:"evidence"`
+	Severity        string `json:"severity,omitempty"`
+	Origin          string `json:"origin,omitempty"`
+	Counterargument string `json:"counterargument,omitempty"`
+	Level           string `json:"evidence_level,omitempty"`
+	Refs            []Ref  `json:"refs,omitempty"`
+	TestArtifact    string `json:"test_artifact_id,omitempty"`
+	FindingID       string `json:"finding_id"`
+	Verdict         string `json:"verdict"`
+	Evidence        string `json:"evidence"`
 }
 type Usage struct {
 	Input   int64 `json:"input_tokens"`
@@ -156,6 +168,12 @@ func (mode ReviewMode) Valid() bool {
 }
 
 func (mode ReviewMode) Blocks(finding Finding, decision Decision) bool {
+	if decision.Origin != "" {
+		finding.Origin = decision.Origin
+	}
+	if decision.Severity != "" {
+		finding.Severity = decision.Severity
+	}
 	if finding.Origin == "preexisting_unrelated" {
 		return false
 	}
@@ -165,7 +183,12 @@ func (mode ReviewMode) Blocks(finding Finding, decision Decision) bool {
 	return decision.Verdict == "confirmed" && finding.Severity == "major"
 }
 
+type Probe struct {
+	FindingID string `json:"finding_id"`
+	Artifact  string `json:"artifact_id"`
+}
 type Run struct {
+	Probes                []Probe           `json:"probes,omitempty"`
 	RefreshOnly           bool              `json:"refresh_only,omitempty"`
 	CIDeadline            int64             `json:"ci_deadline_ms,omitempty"`
 	ID                    string            `json:"id"`

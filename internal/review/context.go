@@ -1,0 +1,218 @@
+package review
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"reviewloop/internal/contract"
+	"sort"
+	"strings"
+)
+
+type Context struct {
+	Anchors                                           map[string]contract.Ref
+	Required                                          []string
+	Signals                                           string
+	Declarations, Callers, Tests, Interfaces, Imports []string
+	Partial                                           bool
+}
+
+func (c Context) Prompt(role string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Обязательные файлы для ссылок %q. Подсказки AST, совпадения имён требуют проверки. Неполный индекс: %t.\n", c.Required, c.Partial)
+	add := func(kind string, rows []string) {
+		if len(rows) > 0 {
+			fmt.Fprintf(&b, "%s: %s\n", kind, strings.Join(rows[:min(24, len(rows))], ", "))
+		}
+	}
+	for _, file := range c.Required {
+		if ref, ok := c.Anchors[file]; ok {
+			fmt.Fprintf(&b, "Включи в refs изменённое объявление %s:%d с symbol=%s.\n", ref.Path, ref.Line, ref.Symbol)
+		}
+	}
+	add("Изменённые объявления", c.Declarations)
+	switch role {
+	case "review_compatibility":
+		add("Интерфейсы", c.Interfaces)
+		add("Возможные вызовы", c.Callers)
+	case "review_consistency", "review_minimalism":
+		add("Импорты", c.Imports)
+		add("Интерфейсы", c.Interfaces)
+		add("Возможные вызовы", c.Callers)
+	default:
+		add("Связанные тесты", c.Tests)
+		add("Возможные вызовы", c.Callers)
+		add("Интерфейсы", c.Interfaces)
+	}
+	return b.String()
+}
+
+// Build indexes immutable snapshots only. No module loading, build scripts or network.
+func Build(root string, changed []string, plan bool) (Context, error) {
+	c := Context{Anchors: map[string]contract.Ref{}}
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return c, err
+	}
+	defer dir.Close()
+	read := func(file string) []byte {
+		info, err := dir.Lstat(file)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			return nil
+		}
+		data, _ := dir.ReadFile(file)
+		return data
+	}
+	if data := read("head/go.mod"); len(data) > 0 {
+		c.Signals = "go.mod " + string(data)
+	}
+	if plan {
+		c.Required = []string{"artifacts/plan.md"}
+		return c, nil
+	}
+	files := map[string]bool{}
+	names := map[string]bool{}
+	for _, rel := range changed {
+		if !fs.ValidPath(rel) || rel == "." {
+			return c, fmt.Errorf("invalid changed path %q", rel)
+		}
+		c.Signals += "\n" + rel
+		// Compare declaration contents, ignoring pure line shifts. Names only
+		// suggest callers; overloaded method names may refer to other types.
+		type decl struct {
+			ref contract.Ref
+			key string
+		}
+		var decls []decl
+		sides := map[string]string{}
+		for _, side := range []string{"head", "base"} {
+			file := side + "/" + rel
+			data := read(file)
+			if len(data) == 0 || strings.ContainsRune(string(data), 0) || strings.TrimSpace(string(data)) == "" {
+				continue
+			}
+			if !files[rel] {
+				c.Required = append(c.Required, file)
+				files[rel] = true
+			}
+			if !strings.HasSuffix(file, ".go") {
+				continue
+			}
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, file, data, parser.SkipObjectResolution)
+			if err != nil {
+				c.Partial = true
+				continue
+			}
+			for _, imp := range f.Imports {
+				c.Imports = append(c.Imports, imp.Path.Value)
+				c.Signals += " " + imp.Path.Value
+			}
+			for _, d := range f.Decls {
+				record := func(id *ast.Ident) {
+					if id.Name == "_" || id.Name == "init" {
+						return
+					}
+					key := contract.Digest([]string{id.Name, string(data[fset.PositionFor(d.Pos(), false).Offset:fset.PositionFor(d.End(), false).Offset])})
+					sides[key] += side
+					decls = append(decls, decl{contract.Ref{Path: file, Line: fset.PositionFor(id.Pos(), false).Line, Symbol: id.Name}, key})
+				}
+				switch v := d.(type) {
+				case *ast.FuncDecl:
+					record(v.Name)
+				case *ast.GenDecl:
+					for _, spec := range v.Specs {
+						switch s := spec.(type) {
+						case *ast.TypeSpec:
+							record(s.Name)
+						case *ast.ValueSpec:
+							for _, n := range s.Names {
+								record(n)
+							}
+						}
+					}
+				}
+			}
+		}
+		for _, item := range decls {
+			if strings.Contains(sides[item.key], "head") && strings.Contains(sides[item.key], "base") {
+				continue
+			}
+			ref := item.ref
+			names[ref.Symbol] = true
+			c.Declarations = append(c.Declarations, fmt.Sprintf("%s:%d %s", ref.Path, ref.Line, ref.Symbol))
+			if files[rel] && c.Required[len(c.Required)-1] == ref.Path {
+				if _, ok := c.Anchors[ref.Path]; !ok {
+					c.Anchors[ref.Path] = ref
+				}
+			}
+		}
+	}
+	if len(files) < len(changed) {
+		c.Partial = true
+		c.Required = append(c.Required, "artifacts/diff.patch")
+	} else if len(changed) == 0 {
+		c.Required = []string{"artifacts/plan.md"}
+	}
+	if len(names) == 0 {
+		return c, nil
+	}
+	count := 0
+	err = fs.WalkDir(dir.FS(), "head", func(file string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && (d.Name() == "vendor" || d.Name() == "node_modules" || strings.HasPrefix(d.Name(), ".")) {
+			return fs.SkipDir
+		}
+		if !strings.HasSuffix(file, ".go") || !d.Type().IsRegular() {
+			return nil
+		}
+		count++
+		if count > 3000 {
+			c.Partial = true
+			return fs.SkipAll
+		}
+		src := read(file)
+		set := token.NewFileSet()
+		f, err := parser.ParseFile(set, file, src, parser.SkipObjectResolution)
+		if err != nil {
+			c.Partial = true
+			return nil
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			ref := func(id *ast.Ident) string {
+				return fmt.Sprintf("%s:%d %s", file, set.PositionFor(id.Pos(), false).Line, id.Name)
+			}
+			switch v := n.(type) {
+			case *ast.CallExpr:
+				id, _ := v.Fun.(*ast.Ident)
+				if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
+					id = sel.Sel
+				}
+				if id != nil && names[id.Name] {
+					if strings.HasSuffix(file, "_test.go") {
+						c.Tests = append(c.Tests, ref(id))
+					} else {
+						c.Callers = append(c.Callers, ref(id))
+					}
+				}
+			case *ast.InterfaceType:
+				for _, m := range v.Methods.List {
+					for _, id := range m.Names {
+						if names[id.Name] {
+							c.Interfaces = append(c.Interfaces, ref(id))
+						}
+					}
+				}
+			}
+			return true
+		})
+		return nil
+	})
+	sort.Strings(c.Required)
+	return c, err
+}

@@ -18,7 +18,14 @@ export type Finding = {
   origin: string;
   scope_reason: string;
 };
+export type ReviewRef = { path: string; line: number; symbol: string };
 export type Decision = {
+  severity?: string;
+  origin?: string;
+  refs?: ReviewRef[];
+  counterargument?: string;
+  evidence_level?: string;
+  test_artifact_id?: string;
   finding_id: string;
   verdict: string;
   evidence: string;
@@ -134,6 +141,7 @@ export type GraphNode = {
   job_plan?: string;
   job_blockers?: string[] | null;
   job_review?: {
+    checks?: { name: string; status: string; reason: string; refs: ReviewRef[] }[];
     assessment?: string;
     findings?: { title: string; location: string }[];
     verdicts?: Record<string, number>;
@@ -226,6 +234,18 @@ export const stageLabels: Record<string, string> = {
   verify_delivery: "Проверка доставки",
 };
 export const roleLabels: Record<string, string> = {
+  test_generator: "Регрессионный тест",
+  requirements: "Требования",
+  failure_paths: "Сценарии сбоев",
+  concurrency: "Конкурентность",
+  consumers: "Потребители",
+  migration: "Миграции",
+  scope: "Границы задачи",
+  reuse: "Повторное использование",
+  boundaries: "Границы модулей",
+  conventions: "Соглашения проекта",
+  not_applicable: "Неприменимо",
+  insufficient_evidence: "Недостаточно данных",
   planner: "Планировщик",
   author: "Автор",
   adjudicator: "Арбитр",

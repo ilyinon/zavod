@@ -92,6 +92,8 @@ test("real controller, plan approval, graph and verified local result", async ({
   await page.getByRole("button", { name: /^Проверка корректности кода .*Завершено$/ }).click();
   await expect(details.getByRole("heading", { name: "Проверка корректности кода" })).toBeVisible();
   await expect(details.getByRole("heading", { name: "Результат ревьюера" })).toBeVisible();
+  await details.getByText("Покрытие ревью · 3").click();
+  await expect(details.getByText("head/implemented.txt:1").first()).toBeVisible();
   await expect(details.getByText("Ответ модели")).toBeVisible();
   await expect(details.getByText("Попытки модели")).toBeVisible();
   await details.getByRole("button", { name: "Открыть лог" }).click();

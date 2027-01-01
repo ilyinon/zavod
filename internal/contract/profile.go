@@ -36,10 +36,13 @@ type Command struct {
 	SkipPatterns []string `json:"skip_patterns,omitempty"`
 }
 type Profile struct {
-	SchemaVersion int                   `json:"schema_version"`
-	Connections   map[string]Connection `json:"connections"`
-	Models        map[string]Model      `json:"models"`
-	Execution     struct {
+	SkillsDir       string                `json:"skills_dir,omitempty"`
+	RegressionImage string                `json:"regression_image,omitempty"`
+	DisableMemory   bool                  `json:"disable_memory,omitempty"`
+	SchemaVersion   int                   `json:"schema_version"`
+	Connections     map[string]Connection `json:"connections"`
+	Models          map[string]Model      `json:"models"`
+	Execution       struct {
 		Mode      string            `json:"mode"`
 		Env       map[string]string `json:"env"`
 		SecretEnv map[string]string `json:"secret_env"`
@@ -105,7 +108,14 @@ func (p Profile) Validate(publish bool) error {
 	if p.SchemaVersion != 1 || p.Execution.Mode != "host" {
 		return fmt.Errorf("требуются schema_version=1 и execution.mode=host")
 	}
-	for _, role := range Roles {
+	if p.RegressionImage != "" && !regexp.MustCompile(`^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$`).MatchString(p.RegressionImage) {
+		return fmt.Errorf("regression_image требует Docker image@sha256:<digest>")
+	}
+	roles := Roles
+	if _, ok := p.Models["test_generator"]; ok {
+		roles = append(append([]string{}, Roles...), "test_generator")
+	}
+	for _, role := range roles {
 		m, ok := p.Models[role]
 		c, connected := p.Connections[m.Connection]
 		if !ok || !connected || strings.TrimSpace(m.Model) == "" || strings.ContainsRune(m.Model, 0) || c.MaxConcurrency < 1 {

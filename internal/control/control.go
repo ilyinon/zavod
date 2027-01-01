@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,8 @@ import (
 	"unicode/utf8"
 
 	"reviewloop/internal/contract"
+	"reviewloop/internal/process"
+	"reviewloop/internal/review"
 	runengine "reviewloop/internal/run"
 	"reviewloop/internal/store"
 	"reviewloop/internal/workspace"
@@ -46,6 +49,12 @@ func (s *Service) Prepare(ctx context.Context, input contract.CreateRun) (contra
 	if err := input.Profile.Validate(input.Publish); err != nil {
 		return r, nil, contract.Fail("invalid_input", err.Error())
 	}
+	if input.Profile.RegressionImage != "" {
+		if _, ok := input.Profile.Models["test_generator"]; !ok {
+			input.Profile.Models = maps.Clone(input.Profile.Models)
+			input.Profile.Models["test_generator"] = input.Profile.Models["adjudicator"]
+		}
+	}
 	if input.ReviewMode == "" {
 		input.ReviewMode = contract.ReviewStrict
 	}
@@ -71,11 +80,27 @@ func (s *Service) Prepare(ctx context.Context, input contract.CreateRun) (contra
 	if err != nil {
 		return r, nil, err
 	}
+	skills, err := review.Load(input.Profile.SkillsDir)
+	if err != nil {
+		return r, nil, err
+	}
+	frozen, _ := json.Marshal(skills)
 	profile, _ := json.Marshal(r.Profile)
 	inputs := []struct {
 		kind string
 		data []byte
-	}{{"task", []byte(r.Task)}, {"profile", profile}, {"rules", []byte(rules)}}
+	}{{"task", []byte(r.Task)}, {"profile", profile}, {"rules", []byte(rules)}, {"skills", frozen}}
+	facts, err := s.Store.Recall(ctx, r, r.Task)
+	if err != nil {
+		return r, nil, err
+	}
+	if len(facts) > 0 {
+		data, _ := json.Marshal(facts)
+		inputs = append(inputs, struct {
+			kind string
+			data []byte
+		}{"memory", data})
+	}
 	for _, file := range r.Profile.ContextFiles {
 		if !filepath.IsAbs(file) {
 			return r, nil, fmt.Errorf("context_files должен содержать абсолютные пути")
@@ -134,6 +159,9 @@ func (s *Service) Action(ctx context.Context, id string, a contract.Action) (con
 	applied := false
 	result, err := s.Store.Apply(ctx, id, a, func(r *contract.Run, tx *sql.Tx) error {
 		applied = true
+		if a.Action == "remember" {
+			return s.Store.Remember(ctx, tx, *r, process.Redact(a.Params.Text, workspace.Secrets(r.Profile)))
+		}
 		if !slices.Contains(r.AllowedActions, a.Action) {
 			return contract.Fail("invalid_transition", "действие недоступно в текущем состоянии")
 		}

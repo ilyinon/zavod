@@ -35,6 +35,7 @@ export function describeWork(node: GraphNode, run: Run, historical: boolean) {
   const target = plan ? "плана" : "кода";
   const titles: Record<string, string> = {
     planner: "Подготовка плана",
+    test_generator: "Генерация регрессионного теста",
     author: node.round && node.round > 1 ? "Доработка кода" : "Реализация плана",
     adjudicator: `Разбор замечаний по ${plan ? "плану" : "коду"}`,
     diagnostician: "Диагностика сбоя",
@@ -91,6 +92,20 @@ export function ReviewJobReport({ node }: { node: GraphNode }) {
     <section className="job-result">
       <h3>{report.verdicts ? "Решение арбитра" : "Результат ревьюера"}</h3>
       {report.assessment && <p className="job-summary">{report.assessment}</p>}
+      {!!report.checks?.length && (
+        <details>
+          <summary>Покрытие ревью · {report.checks.length}</summary>
+          {report.checks.map((check) => (
+            <div key={check.name}>
+              <h4>{label(check.name)} · {label(check.status)}</h4>
+              <p>{check.reason}</p>
+              {check.refs.map((ref, index) => (
+                <div key={index}><code>{ref.path}:{ref.line} {ref.symbol}</code></div>
+              ))}
+            </div>
+          ))}
+        </details>
+      )}
       {!!report.findings?.length && <ul>{report.findings.map((finding, index) => (
         <li key={index}>{finding.title}{finding.location && <div className="muted"><code>{finding.location}</code></div>}</li>
       ))}</ul>}
