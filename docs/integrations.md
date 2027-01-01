@@ -20,7 +20,7 @@ All new options are opt-in. Merge these fragments into a trusted local profile. 
 
 Use `run start --jira --key GO-42` with the usual repo, base and profile. The importer reads recent visible comments, remote links and absolute HTTPS links in Jira content. It resolves page IDs and legacy space/title links only on the configured Confluence origin and context path. It never follows links from page bodies or HTTP redirects. Explicit page_ids count toward the cap. Maximum 16 pages, 200 comments and 1 MiB total. A failed lookup stops import.
 
-Each selected custom field is mandatory. Map it to an unconditional required check that actually covers it, preferably with required_tests. Unmapped fields require manual confirmation with `run accept RUN_ID --criterion jira:customfield_10456 --sha SHA --reason EVIDENCE`. The jira: prefix is reserved. Agents cannot change this mapping.
+Each selected custom field is mandatory. A Jira Cloud ADF criterion requires visible text. Empty paragraphs, whitespace and formatting alone fail import. Map it to an unconditional required check that actually covers it, preferably with required_tests. Unmapped fields require manual confirmation with `run accept RUN_ID --criterion jira:customfield_10456 --sha SHA --reason EVIDENCE`. The jira: prefix is reserved. Agents cannot change this mapping.
 
 ## Related work
 
@@ -39,6 +39,8 @@ Inside `gitlab` configure `reviewer_ids`, optional `watch_seconds` and the follo
 Default commands mode requires the explicit SHA command. Suggest mode records feedback in review_notes and shows suggestions in the delivery panel without reopening the run, even for explicit commands. Trusted mode accepts authorized commands and narrowly recognized English or Russian repair requests. Use trusted mode only with reviewers permitted to trigger code changes. The classifier is heuristic. Questions, scope changes and ambiguous requests require manual review. No reply or resolution is posted.
 
 Inline notes require the current head. An ordinary unpositioned request must have been created since the last delivered observation, otherwise it is advisory. Resolved threads, bot notes, stale positions and acknowledgements are ignored. New actionable notes are batched after the quiet period (trusted default 120 seconds). Each authorized note version is recorded once. Trusted mode defaults to four repair rounds. Further requests become suggestions. Use a new explicit command to clarify an ambiguous note.
+
+Suggestions are recorded in groups of 16. Before a repair changes the source SHA, the controller collects up to 128 notes from one snapshot. Larger discussions first drain in groups of 16 for manual review. Individual comments above 8 KiB and requests exceeding the 128 KiB repair text budget require manual review.
 
 ## JQL queue
 
@@ -62,7 +64,7 @@ Launch the controller with `./bin/reviewloop serve --scheduler /work/intake.json
 
 Paths to profiles are relative to the scheduler file. Use a trusted checkout and keep its base ref up to date. Restrict who may submit tasks matching the JQL. The scheduler uses the configured Jira account, so currentUser() means that account. Queries must fit in 100 pages. Cloud uses cursor pagination, Data Center uses offsets. Rate limits defer polling. Narrow broad queries and avoid overlapping routes. First matching route wins.
 
-SQLite records Jira URL, immutable issue ID and generation in the run creation transaction. Admission caps apply to scheduled work across projects, including queued CI waits and a UTC daily run count. The controller's global concurrency cap and repository reservations still apply. Use profile cost limits separately.
+SQLite records Jira URL, immutable issue ID and generation in the run creation transaction. Manual and scheduled imports share an active issue check across repositories. The scheduler skips successful manual runs unless the route specifies a requeue generation. Admission caps apply to scheduled work across projects, including queued CI waits and a UTC daily run count. The controller's global concurrency cap and repository reservations still apply. Use profile cost limits separately.
 
 Create an empty intake.pause file in the controller data directory to stop admission and scheduled dispatch. Remove it to resume. In-flight work continues. Without --scheduler, scheduled queue entries remain parked. Interrupted workers retain their existing manual resume behavior. To repeat a finished task, add `"requeue":{"DEPLOY-123":1}` to its route and restart. Increase the number for each deliberate repeat. Removing the override cannot replay a claim.
 
@@ -91,6 +93,6 @@ All effects are optional. To opt into closure after a verified external merge ad
 
 The controller verifies the issue ID before writing and stores intentions alongside the run in SQLite. A single background worker publishes a stable remote link for the Draft MR, requests Review after verified delivery, and checks the matching GitLab MR before Done. Clarification messages contain a run identifier and a generic notice only. They are filtered on reimport. The worker does not merge, approve or deploy.
 
-Inspect delivery with `./bin/reviewloop run jira-outbox RUN_ID`. Confirmed operations were read back. Pending operations wait for a dependency, a poll or a bounded retry. Skipped operations were disabled or superseded. Attention requires checking the remote state and completing the action manually. After an ambiguous POST, comments and transitions are only read back, never blindly posted again. A crash after persisting intent but before sending may need manual recovery. Links use a stable globalId. GitLab delivery and Jira delivery are tracked separately.
+Inspect delivery with `./bin/reviewloop run jira-outbox RUN_ID`. Confirmed operations were read back. A refresh or revalidation of the same candidate defers transitions until its delivery evidence returns. A confirmed external merge still requires matching the MR and SHA. Pending operations wait for a dependency, a poll or a bounded retry. Skipped operations were disabled or superseded. Attention requires checking the remote state and completing the action manually. After an ambiguous POST, comments and transitions are only read back, never blindly posted again. A crash after persisting intent but before sending may need manual recovery. Links use a stable globalId. GitLab delivery and Jira delivery are tracked separately.
 
 Stop the writer by restarting without --jira-writes. Remove writeback from new profiles too. Existing pending operations require the original route configuration to resume. Removing an option does not undo remote changes. Before upgrading, stop the controller and back up its data directory. Roll back with the prior binary and matching backup, then reconcile any remote actions.
