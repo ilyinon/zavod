@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -218,37 +219,123 @@ func (c *Client) VerifyTarget(ctx context.Context, r contract.Run) error {
 		return contract.Fail("evidence_stale", "already_fixed: текущий target отличается от проверенного candidate")
 	}
 
-	query := "/pipelines?sha=" + url.QueryEscape(target) + "&ref=" + url.QueryEscape(g.TargetBranch)
-	pipelines, err := pages[Pipeline](ctx, c, g, projectPath(g)+query)
+	latest, err := c.latestPipeline(ctx, r, 0, target)
 	if err != nil {
 		return err
 	}
+	if latest == nil {
+		return fmt.Errorf("already_fixed: отсутствует pipeline точного target SHA")
+	}
+	pipeline, err := c.pipelineDetail(ctx, r, *latest, true)
+	if err != nil {
+		return err
+	}
+	jobs, err := c.graph(ctx, g, pipeline)
+	if err != nil {
+		return err
+	}
+	v := selectJobs(g, pipeline, jobs)
+	if v.outcome != "passed" {
+		return fmt.Errorf("already_fixed: target CI и обязательные jobs ещё не подтверждены")
+	}
+	p := &contract.Publication{OperationID: contract.ID(), CandidateSHA: target, TargetSHA: target, PipelineID: pipeline.ID, PipelineSHA: pipeline.SHA, Status: "success", Jobs: v.states, Evidence: v.evidence, Outcome: v.outcome, Ready: true, ObservedAt: contract.Now()}
+	if err = c.confirmCI(ctx, r, p, false); err != nil {
+		return err
+	}
+	if err = c.checkTarget(ctx, g, target); err != nil {
+		return err
+	}
+	return c.save(ctx, r.ID, p)
+}
+
+// Use identical selection rules for the first observation and every
+// confirmation. A target-only delivery has no MR.
+func (c *Client) latestPipeline(ctx context.Context, r contract.Run, iid int, target string) (*Pipeline, error) {
+	g := r.Profile.GitLab
+	path := projectPath(g) + "/merge_requests/" + strconv.Itoa(iid) + "/pipelines"
+	if iid == 0 {
+		path = projectPath(g) + "/pipelines?sha=" + url.QueryEscape(target) + "&ref=" + url.QueryEscape(g.TargetBranch)
+	}
+	pipelines, err := pages[Pipeline](ctx, c, g, path)
+	if err != nil {
+		return nil, err
+	}
 	slices.SortFunc(pipelines, newestFirst)
-	for _, pipeline := range pipelines {
-		if pipeline.SHA != target || pipeline.Ref != g.TargetBranch {
+
+	for i := range pipelines {
+		pipeline := &pipelines[i]
+		if iid == 0 {
+			if pipeline.SHA == target && pipeline.Ref == g.TargetBranch {
+				return pipeline, nil
+			}
 			continue
 		}
-		id := pipeline.ID
-		pipeline = Pipeline{}
-		if err = c.request(ctx, g, "GET", projectPath(g)+"/pipelines/"+strconv.Itoa(id), nil, &pipeline); err != nil {
-			return err
+		if g.PipelineKind == "branch" && pipeline.SHA == r.CandidateSHA && pipeline.Ref == r.Branch {
+			return pipeline, nil
 		}
-		if pipeline.ID != id || pipeline.SHA != target || pipeline.Ref != g.TargetBranch {
-			return fmt.Errorf("target pipeline identity изменилась")
+		if g.PipelineKind == "merged_result" && pipeline.Source == "merge_request_event" {
+			var commit struct {
+				Parents []string `json:"parent_ids"`
+			}
+			if err = c.request(ctx, g, "GET", projectPath(g)+"/repository/commits/"+url.PathEscape(pipeline.SHA), nil, &commit); err != nil {
+				return nil, err
+			}
+			if len(commit.Parents) == 2 && ((commit.Parents[0] == target && commit.Parents[1] == r.CandidateSHA) || (commit.Parents[1] == target && commit.Parents[0] == r.CandidateSHA)) {
+				return pipeline, nil
+			}
 		}
-		jobs, err := c.graph(ctx, g, pipeline)
+	}
+
+	return nil, nil
+}
+
+func (c *Client) pipelineDetail(ctx context.Context, r contract.Run, expected Pipeline, targetOnly bool) (Pipeline, error) {
+	g := r.Profile.GitLab
+	var actual Pipeline
+	if err := c.request(ctx, g, "GET", projectPath(g)+"/pipelines/"+strconv.Itoa(expected.ID), nil, &actual); err != nil {
+		return actual, err
+	}
+	valid := actual.ID > 0 && actual.ID == expected.ID && actual.SHA == expected.SHA
+	switch {
+	case targetOnly:
+		valid = valid && actual.Ref == g.TargetBranch
+	case g.PipelineKind == "branch":
+		valid = valid && actual.Ref == r.Branch
+	default:
+		valid = valid && actual.Source == "merge_request_event"
+	}
+	if !valid {
+		return actual, contract.Fail("evidence_stale", "Pipeline identity changed")
+	}
+	return actual, nil
+}
+
+func (c *Client) confirmCI(ctx context.Context, r contract.Run, p *contract.Publication, recheckJobs bool) error {
+	g := r.Profile.GitLab
+	if recheckJobs {
+		root := Pipeline{ID: p.PipelineID, Status: p.Status}
+		jobs, err := c.graph(ctx, g, root)
 		if err != nil {
 			return err
 		}
-		v := selectJobs(g, pipeline, jobs)
-		if v.outcome != "passed" {
-			return fmt.Errorf("already_fixed: target CI и обязательные jobs ещё не подтверждены")
+		v := selectJobs(g, root, jobs)
+		if v.outcome != "passed" || !reflect.DeepEqual(v.evidence, p.Evidence) {
+			return contract.Fail("evidence_stale", "Required CI jobs changed during verification")
 		}
-		if err = c.checkTarget(ctx, g, target); err != nil {
-			return err
-		}
-		p := &contract.Publication{OperationID: contract.ID(), CandidateSHA: target, TargetSHA: target, PipelineID: pipeline.ID, PipelineSHA: pipeline.SHA, Status: "success", Jobs: v.states, Evidence: v.evidence, Outcome: v.outcome, Ready: true, ObservedAt: contract.Now()}
-		return c.save(ctx, r.ID, p)
 	}
-	return fmt.Errorf("already_fixed: отсутствует pipeline точного target SHA")
+	latest, err := c.latestPipeline(ctx, r, p.MRIID, p.TargetSHA)
+	if err != nil {
+		return err
+	}
+	if latest == nil || latest.ID != p.PipelineID || latest.SHA != p.PipelineSHA {
+		return contract.Fail("evidence_stale", "Latest matching pipeline changed during verification")
+	}
+	detail, err := c.pipelineDetail(ctx, r, *latest, p.MRIID == 0)
+	if err != nil {
+		return err
+	}
+	if detail.Status != "success" {
+		return contract.Fail("evidence_stale", "Pipeline is no longer successful")
+	}
+	return nil
 }

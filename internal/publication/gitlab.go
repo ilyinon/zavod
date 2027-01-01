@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -214,6 +213,7 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 		p.OperationID = contract.ID()
 		p.ExpectedRemoteSHA = remote
 		p.DeliveredAt = ""
+		p.ReadyPending = false
 		p.CandidateSHA = r.CandidateSHA
 	}
 	p.Ready = false
@@ -326,6 +326,9 @@ func (c *Client) restoreDraft(ctx context.Context, r contract.Run, cause error) 
 		err = c.ensureDraft(cleanup, r, r.Publication)
 	}
 	if err != nil {
+		if cause == nil {
+			return fmt.Errorf("Draft restoration unconfirmed: %w", err)
+		}
 		return fmt.Errorf("%w (Draft restoration unconfirmed: %v)", cause, err)
 	}
 	return cause
@@ -364,10 +367,10 @@ func (c *Client) ConfirmDelivery(ctx context.Context, r contract.Run) error {
 	if p == nil || !p.Ready || p.CandidateSHA != r.CandidateSHA {
 		return contract.Fail("evidence_stale", "Missing verified publication")
 	}
-	var err error
-	if p.MRIID == 0 {
+	err := c.confirmCI(ctx, r, p, true)
+	if err == nil && p.MRIID == 0 {
 		err = c.checkTarget(ctx, r.Profile.GitLab, r.CandidateSHA)
-	} else {
+	} else if err == nil {
 		var mr MR
 		mr, err = c.recheckRefs(ctx, r)
 		if err == nil && (mr.Draft || !mergeAllowed(mr.MergeStatus)) {
@@ -415,7 +418,9 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 	if err != nil {
 		return false, err
 	}
-	p.Ready = false
+	if mr.Draft {
+		p.ReadyPending = false
+	}
 	p.MergeStatus = mr.MergeStatus
 	p.StaleReason = ""
 	sha, err := c.branch(ctx, g, r.Branch)
@@ -440,30 +445,23 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 	}
 	p.Evidence = nil
 	p.Outcome = "pending"
-	pipelines, err := pages[Pipeline](ctx, c, g, projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID)+"/pipelines")
-	if err != nil {
-		return false, err
-	}
-	slices.SortFunc(pipelines, newestFirst)
-	var chosen *Pipeline
-	for i := range pipelines {
-		pipeline := &pipelines[i]
-		if g.PipelineKind == "branch" && pipeline.SHA == r.CandidateSHA && pipeline.Ref == r.Branch {
-			chosen = pipeline
-			break
+	// A title PUT can start another pipeline. A missing required job
+	// initially produces a pending observation, not an error.
+	wait := func() (bool, error) {
+		if r.RefreshOnly {
+			return false, nil
 		}
-		if g.PipelineKind == "merged_result" && pipeline.Source == "merge_request_event" {
-			var commit struct {
-				Parents []string `json:"parent_ids"`
-			}
-			if err = c.request(ctx, g, "GET", projectPath(g)+"/repository/commits/"+url.PathEscape(pipeline.SHA), nil, &commit); err != nil {
+		if !mr.Draft && p.ReadyPending {
+			if err := c.restoreDraft(ctx, r, nil); err != nil {
 				return false, err
 			}
-			if len(commit.Parents) == 2 && ((commit.Parents[0] == target && commit.Parents[1] == r.CandidateSHA) || (commit.Parents[1] == target && commit.Parents[0] == r.CandidateSHA)) {
-				chosen = pipeline
-				break
-			}
+			p.ReadyPending = false
 		}
+		return false, c.save(ctx, r.ID, p)
+	}
+	chosen, err := c.latestPipeline(ctx, r, p.MRIID, target)
+	if err != nil {
+		return false, err
 	}
 	if chosen == nil {
 		p.Status = "waiting"
@@ -471,16 +469,13 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 		p.PipelineSHA = ""
 		p.Jobs = nil
 		p.ObservedAt = contract.Now()
-		return false, c.save(ctx, r.ID, p)
+		return wait()
 	}
-	expected := *chosen
-	chosen = &Pipeline{}
-	if err = c.request(ctx, g, "GET", projectPath(g)+"/pipelines/"+strconv.Itoa(expected.ID), nil, chosen); err != nil {
+	pipeline, err := c.pipelineDetail(ctx, r, *chosen, false)
+	if err != nil {
 		return false, err
 	}
-	if chosen.ID < 1 || g.PipelineKind == "merged_result" && chosen.Source != "merge_request_event" || chosen.ID != expected.ID || chosen.SHA != expected.SHA || (g.PipelineKind == "branch" && chosen.Ref != r.Branch) {
-		return false, contract.Fail("evidence_stale", "GitLab вернул другой pipeline или SHA")
-	}
+	chosen = &pipeline
 	p.PipelineID = chosen.ID
 	p.PipelineSHA = chosen.SHA
 	p.TargetSHA = target
@@ -491,7 +486,7 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 	if err != nil {
 		var ce *contract.Error
 		if errors.As(err, &ce) && ce.Code == "ci_graph_pending" {
-			return false, c.save(ctx, r.ID, p)
+			return wait()
 		}
 		return false, err
 	}
@@ -501,7 +496,7 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 	p.Outcome = v.outcome
 	all := v.outcome == "passed"
 	if !r.RefreshOnly && !all {
-		if err = c.save(ctx, r.ID, p); err != nil {
+		if _, err = wait(); err != nil {
 			return false, err
 		}
 		switch v.outcome {
@@ -514,7 +509,12 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 		}
 	}
 	if all && (ready || r.RefreshOnly) {
-		mr, err = c.recheckRefs(ctx, r)
+		// Jobs can be retried on the same SHA. Check them again before
+		// removing Draft, then verify pipeline identity after graph reads.
+		err = c.confirmCI(ctx, r, p, ready && canWrite && mr.Draft && !r.RefreshOnly)
+		if err == nil {
+			mr, err = c.recheckRefs(ctx, r)
+		}
 		if err != nil {
 			p.StaleReason = err.Error()
 			if !r.RefreshOnly {
@@ -538,6 +538,11 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 			if !canWrite {
 				return false, c.save(ctx, r.ID, p)
 			}
+			// Persist the intent across polling, cancellation and restart.
+			p.ReadyPending = true
+			if err = c.save(ctx, r.ID, p); err != nil {
+				return false, err
+			}
 			title := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(mr.Title, "Draft:"), "WIP:"))
 			if err = c.request(ctx, g, "PUT", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), map[string]any{"title": title}, nil); err != nil {
 				return false, c.restoreDraft(ctx, r, err)
@@ -551,6 +556,7 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 		if !mergeAllowed(mr.MergeStatus) {
 			return false, fmt.Errorf("MR merge status: %s", mr.MergeStatus)
 		}
+		p.ReadyPending = false
 		p.Ready = true
 	}
 	if err = c.save(ctx, r.ID, p); err != nil {

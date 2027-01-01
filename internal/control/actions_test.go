@@ -105,7 +105,7 @@ func TestRemoteRefreshKeepsEvidenceAndBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rt.calls != 10 || after.Publication.PipelineID != 25 || after.Status != "delivered" || after.Publication.Ready || after.Publication.StaleReason == "" || after.RefreshOnly || len(after.Gates) != 3 || after.Budgets["code_rounds"].Consumed != 2 {
+	if rt.calls != 12 || after.Publication.PipelineID != 25 || after.Status != "delivered" || after.Publication.Ready || after.Publication.StaleReason == "" || after.RefreshOnly || len(after.Gates) != 3 || after.Budgets["code_rounds"].Consumed != 2 {
 		t.Fatalf("unexpected readback: %+v calls=%d", after, rt.calls)
 	}
 	a = contract.Action{OperationID: contract.ID(), ExpectedRevision: after.Revision, Action: "re_review"}
