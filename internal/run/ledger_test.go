@@ -36,3 +36,34 @@ func TestDispositionAndReopening(t *testing.T) {
 		t.Fatal(r.Ledger, r.Reopened)
 	}
 }
+
+func TestEachPendingNoteNeedsCurrentCodeEvidence(t *testing.T) {
+	r := contract.Run{Phase: "code_review", ReviewMode: contract.ReviewStandard, CandidateSHA: "head", Notes: []contract.Note{
+		{ID: 7, Hash: "a", Pending: true}, {ID: 8, Hash: "b", Pending: true}, {ID: 9, Suggestion: true},
+	}, Gates: map[string]contract.Gate{"code": {SHA: "head", Artifacts: []string{"judge"}}}}
+	claims := pending(r, r.Phase)
+	if len(claims) != 2 {
+		t.Fatal(claims)
+	}
+	if verifyDisposition(r, []byte(`{"decisions":[{"finding_id":"mr-note-7-a","verdict":"disproved","refs":[{"path":"artifacts/task.md"}]}]}`)) == nil {
+		t.Fatal("task-only evidence accepted")
+	}
+	for i, f := range claims {
+		if checkNoteEvidence(r) == nil {
+			t.Fatalf("missing decision %d accepted", i)
+		}
+		if !disposition(&r, f, contract.Decision{FindingID: f.ID, Verdict: "minor", Severity: "minor"}, "judge") {
+			t.Fatal("unmet request dismissed in standard mode")
+		}
+		if disposition(&r, f, contract.Decision{FindingID: f.ID, Verdict: "disproved", Refs: []contract.Ref{{Path: "head/foo.go", Line: 1}}}, "judge") {
+			t.Fatal("verified request still blocking")
+		}
+	}
+	if err := checkNoteEvidence(r); err != nil {
+		t.Fatal(err)
+	}
+	r.CandidateSHA = "new"
+	if checkNoteEvidence(r) == nil || len(pending(r, r.Phase)) != 2 {
+		t.Fatal("reused evidence on another commit")
+	}
+}

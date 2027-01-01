@@ -216,6 +216,9 @@ func (e *Engine) localGates(ctx context.Context, r contract.Run) error {
 			return contract.Fail("evidence_stale", "unresolved finding: "+item.Finding.ID)
 		}
 	}
+	if err := checkNoteEvidence(r); err != nil {
+		return err
+	}
 	if err := e.acceptance(ctx, r); err != nil {
 		return err
 	}
@@ -441,6 +444,9 @@ func (e *Engine) finishDelivery(ctx context.Context, r contract.Run, status stri
 		return err
 	}
 	return e.complete(ctx, r, func(current *contract.Run) error {
+		if err := checkNoteEvidence(*current); err != nil {
+			return err
+		}
 		current.CIDeadline = 0
 		current.Status = status
 		current.Publication.DeliveredAt = r.Publication.DeliveredAt
@@ -927,6 +933,9 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 			ids[i] = finding.ID
 		}
 		instructions := judgePrompt
+		if !plan && len(pendingNotes(r)) > 0 {
+			instructions = "For each mr-note ID, judge the claim that this request remains unmet. Return disproved only if the current candidate satisfies it, citing head/ or artifacts/diff.patch. Confirm missing changes. Mark ambiguous or out-of-scope requests unresolved. Give a separate decision for every note.\n" + instructions
+		}
 		if len(carry) > 0 {
 			ids := []string{}
 			for _, f := range carry {
