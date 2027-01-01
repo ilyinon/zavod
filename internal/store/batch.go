@@ -41,7 +41,7 @@ func (s *Store) CreateBatch(ctx context.Context, b contract.Batch, runs []contra
 	if err = saveReceipt(ctx, tx, operationID, digest, result); err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.Fault.Do("db.createBatch", tx.Commit)
 }
 func (s *Store) ApplyBatch(ctx context.Context, id string, a contract.Action) (contract.Receipt, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -88,7 +88,7 @@ func (s *Store) ApplyBatch(ctx context.Context, id string, a contract.Action) (c
 	if err = saveReceipt(ctx, tx, a.OperationID, digest, result); err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.Fault.Do("db.applyBatch", tx.Commit)
 }
 
 func (s *Store) Recover(ctx context.Context) error {
@@ -156,5 +156,5 @@ func (s *Store) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.Fault.Do("db.recover", tx.Commit)
 }

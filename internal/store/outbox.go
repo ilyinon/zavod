@@ -64,11 +64,13 @@ func enqueueJira(ctx context.Context, tx *sql.Tx, r contract.Run) error {
 // Each mutation records intent before HTTP, so a retry starts with readback.
 func (s *Store) NextJira(ctx context.Context) (JiraEvent, error) {
 	var e JiraEvent
-	err := s.DB.QueryRowContext(ctx, `UPDATE jira_outbox SET next_at=unixepoch()+120 WHERE id=(
+	err := s.Fault.Do("db.leaseJira", func() error {
+		return s.DB.QueryRowContext(ctx, `UPDATE jira_outbox SET next_at=unixepoch()+120 WHERE id=(
  SELECT a.id FROM jira_outbox a WHERE a.state='pending' AND a.next_at<=unixepoch()
  AND NOT EXISTS(SELECT 1 FROM jira_outbox b WHERE b.run_id=a.run_id AND b.id<a.id AND b.state='pending' AND b.kind IN ('progress','review') AND a.kind IN ('review','done'))
  ORDER BY a.next_at,a.id LIMIT 1)
  RETURNING id,run_id,kind,ref,posted,attempts`).Scan(&e.ID, &e.RunID, &e.Kind, &e.Ref, &e.Posted, &e.Attempts)
+	})
 	return e, err
 }
 
@@ -120,20 +122,20 @@ func (s *Store) PostingJira(ctx context.Context, e JiraEvent, posted bool) error
 	if err != nil || n != 1 {
 		return fmt.Errorf("missing Jira operation")
 	}
-	return tx.Commit()
+	return s.Fault.Do("db.postIntent", tx.Commit)
 }
 
 // Resume can win the race with a worker holding a pre-cancel lease.
 // In that case release the lease and let the worker re-evaluate the event.
 func (s *Store) CancelJiraLease(ctx context.Context, e JiraEvent) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE jira_outbox SET next_at=0,detail='superseded',
+	err := s.exec(ctx, "db.cancelLease", `UPDATE jira_outbox SET next_at=0,detail='superseded',
     state=CASE WHEN (SELECT json_extract(CAST(data AS TEXT),'$.status') FROM runs WHERE id=run_id)='cancelled'
     THEN 'skipped' ELSE 'pending' END WHERE id=? AND state='pending'`, e.ID)
 	return err
 }
 
 func (s *Store) FinishJira(ctx context.Context, e JiraEvent, state, detail string, delay time.Duration) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE jira_outbox SET state=?,detail=?,attempts=?,next_at=? WHERE id=?`, state, detail, e.Attempts, time.Now().Add(delay).Unix(), e.ID)
+	err := s.exec(ctx, "db.finishJira", `UPDATE jira_outbox SET state=?,detail=?,attempts=?,next_at=? WHERE id=?`, state, detail, e.Attempts, time.Now().Add(delay).Unix(), e.ID)
 	return err
 }
 

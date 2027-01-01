@@ -199,6 +199,12 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 					verdict = "unresolved"
 				}
 			}
+			if strings.Contains(string(prompt), "fixture_mixed") && len(decisions) == 1 && !recheck {
+				verdict = "unresolved"
+			}
+			if strings.Contains(string(prompt), "fixture_late_missing") && strings.HasPrefix(match[1], "mr-note-") {
+				verdict = "unresolved"
+			}
 			severity := "major"
 			if verdict == "minor" {
 				severity = "minor"
@@ -231,6 +237,16 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 					marker.Close()
 					checks[0].Status = "failed"
 					result.(map[string]any)["findings"] = []any{map[string]string{"check": checks[0].Name, "title": "fixture finding", "severity": severity, "location": fmt.Sprintf("%s:%d", refs[len(refs)-1].Path, refs[len(refs)-1].Line), "scenario": "fixture scenario", "impact": "fixture impact", "evidence": "fixture evidence", "suggested_fix": "fixture fix", "origin": "introduced", "scope_reason": "task acceptance"}}
+					if strings.Contains(string(prompt), "fixture_mixed") {
+						items := result.(map[string]any)["findings"].([]any)
+						second := map[string]string{}
+						for k, v := range items[0].(map[string]string) {
+							second[k] = v
+						}
+						second["title"] = "missing requirement"
+						second["scenario"] = "ask for missing input"
+						result.(map[string]any)["findings"] = append(items, second)
+					}
 				}
 			}
 		}

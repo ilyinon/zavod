@@ -44,6 +44,10 @@ Read-only refresh preserves the delivery timestamp. Actionable notes stay pendin
 
 Suggestions are recorded in groups of 16. Before a repair changes the source SHA, the controller collects up to 128 notes from one snapshot. Larger discussions first drain in groups of 16 for manual review. Individual comments above 8 KiB and requests exceeding the 128 KiB repair text budget require manual review.
 
+Before replacing an MR head, the controller confirms Draft and reads discussions again against the prior SHA. New actionable versions reopen implementation with the outstanding requests. A quiet period postpones the push. GitLab cannot atomically lock discussions with a Git push. A comment arriving after the final read can still require a new command against the updated SHA.
+
+Cancelling a provisional Ready change blocks resume until the controller confirms Draft. Retry the same cancellation operation ID to reconcile immediately. The controller also checks stopped runs every five seconds and on startup. After confirmation, the saved receipt contains the revision to use for resume.
+
 ## JQL queue
 
 Launch the controller with `./bin/reviewloop serve --scheduler /work/intake.json`. Only a local administrator-supplied file can enable polling. Start with a dedicated label and publication off.

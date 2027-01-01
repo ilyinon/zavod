@@ -174,7 +174,7 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 		}
 		return err
 	}
-	if err = c.Apply(ctx, m); err != nil {
+	if err = s.Store.Fault.Do("jira."+e.Kind, func() error { return c.Apply(ctx, m) }); err != nil {
 		var throttle *source.Throttled
 		if errors.As(err, &throttle) {
 			if resetErr := s.Store.PostingJira(ctx, e, false); resetErr != nil {

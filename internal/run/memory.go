@@ -123,9 +123,11 @@ func (e *Engine) complete(ctx context.Context, r contract.Run, finish func(*cont
 		if err := e.Publication.ConfirmDelivery(ctx, r); err != nil {
 			return e.handleChangedRequirements(ctx, r, err)
 		}
+	} else if err := e.readiness(ctx, r); err != nil {
+		return e.handleChangedRequirements(ctx, r, err)
 	}
 	return e.Store.Complete(ctx, r.ID, func(cur *contract.Run) error {
-		if cur.InputVersion != r.InputVersion || cur.CandidateSHA != r.CandidateSHA || cur.Status != "running" {
+		if cur.Revision != r.Revision || cur.Phase != r.Phase || cur.InputVersion != r.InputVersion || cur.CandidateSHA != r.CandidateSHA || cur.Status != "running" {
 			return context.Canceled
 		}
 		cur.DiffStats = stats

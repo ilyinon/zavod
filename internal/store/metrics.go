@@ -168,5 +168,8 @@ func (s *Store) Metrics(ctx context.Context, id string) (RunMetrics, error) {
 		return out, err
 	}
 	err = tx.QueryRowContext(ctx, `SELECT count(DISTINCT fingerprint) FROM review_outcomes WHERE run_id=? AND verdict='confirmed'`, id).Scan(&out.Total.Unique)
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	return out, s.Fault.Do("db.metrics", tx.Commit)
 }

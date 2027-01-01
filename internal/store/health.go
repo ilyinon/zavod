@@ -15,7 +15,7 @@ func (s *Store) Health(ctx context.Context, id string) (string, error) {
 	return reason, err
 }
 func (s *Store) StopConnection(ctx context.Context, id, reason string) error {
-	_, err := s.DB.ExecContext(ctx, "INSERT INTO connection_health(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", id, reason)
+	err := s.exec(ctx, "db.stopConnection", "INSERT INTO connection_health(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", id, reason)
 	return err
 }
 func (s *Store) RestoreConnection(ctx context.Context, tx *sql.Tx, id string) error {

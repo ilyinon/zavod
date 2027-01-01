@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"reviewloop/internal/contract"
+	"reviewloop/internal/fault"
 	"reviewloop/internal/source"
 	"reviewloop/internal/store"
 )
@@ -19,22 +20,47 @@ type jiraTransport func(*http.Request) (*http.Response, error)
 
 func (f jiraTransport) RoundTrip(q *http.Request) (*http.Response, error) { return f(q) }
 func TestJiraOutbox(t *testing.T) {
-	testJiraOutbox(t, "")
+	testJiraOutbox(t, "", false)
+}
+func TestJiraWriteFaults(t *testing.T) {
+	testJiraOutbox(t, "", true)
 }
 
 func TestJiraDoneRequiresCurrentRun(t *testing.T) {
 	for _, when := range []string{"before_merge", "during_transition_lookup"} {
-		t.Run(when, func(t *testing.T) { testJiraOutbox(t, when) })
+		t.Run(when, func(t *testing.T) { testJiraOutbox(t, when, false) })
 	}
 }
 
-func testJiraOutbox(t *testing.T, requeue string) {
+func testJiraOutbox(t *testing.T, requeue string, inject bool) {
 	ctx := context.Background()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	// Reject the first write before dispatch, lose the next response and
+	// require readback before any subsequent POST for the same kind.
+	stages := map[string]int{}
+	if inject {
+		db.Fault = func(p string, e fault.Edge) error {
+			kind, ok := strings.CutPrefix(p, "jira.")
+			if !ok {
+				return nil
+			}
+			switch {
+			case stages[kind] == 0 && e == fault.Before:
+				stages[kind]++
+				return &source.Throttled{}
+			case stages[kind] == 1 && e == fault.After:
+				stages[kind]++
+				return errors.New("lost response")
+			case stages[kind] >= 2:
+				t.Fatal("blind retry", kind)
+			}
+			return nil
+		}
+	}
 	svc := New(ctx, db)
 	defer svc.Shutdown()
 	ep := contract.Endpoint{Edition: "dc", URL: "https://jira.example", TokenEnv: "JIRA_WRITER"}
@@ -101,6 +127,9 @@ func testJiraOutbox(t *testing.T, requeue string) {
 			default:
 				t.Fatal(q.URL)
 			}
+			if inject {
+				return response(map[string]any{})
+			}
 			// Jira applied the operation but the response never reached us.
 			return nil, errors.New("lost response")
 		}
@@ -141,7 +170,21 @@ func testJiraOutbox(t *testing.T, requeue string) {
 			t.Fatal(err)
 		}
 	}
-	work := func(kind string) { t.Helper(); doWork(t, kind) }
+	work := func(kind string) {
+		t.Helper()
+		before := posts
+		stage := stages[kind]
+		doWork(t, kind)
+		if stage == 0 && stages[kind] == 1 {
+			if before != posts {
+				t.Fatal("write despite pre-dispatch failure", kind)
+			}
+			doWork(t, kind)
+			if posts != before+1 || stages[kind] != 2 {
+				t.Fatal("write not applied once", kind)
+			}
+		}
+	}
 	work("progress")
 	work("progress")
 	if status != 2 || posts != 1 {
@@ -236,6 +279,9 @@ func testJiraOutbox(t *testing.T, requeue string) {
 		t.Fatal(events, err, status, posts)
 	}
 	for _, e := range events {
+		if inject && stages[e.Kind] != 2 {
+			t.Fatal("missing Jira fault", e.Kind)
+		}
 		if e.State != "confirmed" {
 			t.Fatal(events)
 		}

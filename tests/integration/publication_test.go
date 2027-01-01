@@ -3,15 +3,18 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
 	"path/filepath"
+	"reviewloop/internal/fault"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,12 +37,28 @@ func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
 }
 
 func TestPendingDelivery(t *testing.T) {
-	for _, tc := range []string{"late_source", "requirements_late", "timeout", "cancel_pending", "requirements_child_retry"} {
+	for _, tc := range []string{"late_source", "requirements_late", "timeout", "cancel_pending", "cancel_lost", "cancel_retry", "cancel_background", "requirements_child_retry", "late_edit", "late_extra"} {
 		t.Run(tc, func(t *testing.T) { testRepublish(t, tc) })
 	}
 }
 
+func TestReadinessBoundaries(t *testing.T) {
+	for _, boundary := range []string{"local", "ready", "delivered"} {
+		t.Run(boundary, func(t *testing.T) { testRepublish(t, "blocker/"+boundary) })
+	}
+}
+
+func TestPublicationFaults(t *testing.T) {
+	for _, point := range []string{"git.push", "gitlab.create", "gitlab.ready", "db.complete"} {
+		for _, edge := range []fault.Edge{fault.Before, fault.After} {
+			name := point + "/" + string(edge)
+			t.Run(name, func(t *testing.T) { testRepublish(t, name) })
+		}
+	}
+}
+
 func testRepublish(t *testing.T, tc string) {
+	point, edge, inject := strings.Cut(tc, "/")
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	checkout := repo(t)
@@ -68,7 +87,10 @@ func testRepublish(t *testing.T, tc string) {
 	changed := false
 	graphReads := 0
 	readyWrites := 0
-	pending := tc == "late_source" || tc == "requirements_late" || tc == "timeout" || tc == "cancel_pending"
+	cancelCase := strings.HasPrefix(tc, "cancel_")
+	lateCase := strings.HasPrefix(tc, "late_") && tc != "late_source"
+	var lateHead string
+	pending := tc == "late_source" || tc == "requirements_late" || tc == "timeout" || cancelCase
 	child := tc == "requirements_child_retry"
 	requestText := "fixture_postreview"
 	if tc == "noop" {
@@ -119,6 +141,13 @@ func testRepublish(t *testing.T, tc string) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"commit": map[string]string{"id": sha}})
 		case path == "/projects/42/merge_requests" && r.Method == "GET":
 			if repairing && mr != nil && mr.State == "opened" {
+				// A reviewer updates a request while the previous repair is running.
+				if lateCase && lateHead == "" {
+					lateHead = mr.SHA
+					if tc == "late_edit" {
+						requestText = "/zavod fix " + lateHead + " fixture_late_missing"
+					}
+				}
 				if tc == "closed" || tc == "deleted" {
 					if _, e := workspace.Git(ctx, remote, "update-ref", "-d", "refs/heads/"+mr.Source); e != nil {
 						t.Error(e)
@@ -147,6 +176,10 @@ func testRepublish(t *testing.T, tc string) {
 			mr = &publication.MR{IID: 11, SourceProjectID: 42, TargetProjectID: 42, ProjectID: 42, Source: input.Source, Target: input.Target, State: "opened", SHA: sha, URL: origin + "/project/-/merge_requests/11", Title: input.Title, Draft: true, MergeStatus: "draft_status"}
 			mr.Author.ID = 7
 			created++
+			if inject {
+				_ = json.NewEncoder(w).Encode(mr)
+				return
+			}
 			w.WriteHeader(503)
 			fmt.Fprint(w, `{"message":"response lost after write"}`)
 		case path == "/projects/42/merge_requests/11" && r.Method == "PUT":
@@ -195,6 +228,9 @@ func testRepublish(t *testing.T, tc string) {
 				repairing = true
 			}
 			notes := []any{map[string]any{"id": 1, "author": map[string]int{"id": 17}, "body": requestText}}
+			if tc == "late_extra" && lateHead != "" {
+				notes = append(notes, map[string]any{"id": 2, "author": map[string]int{"id": 17}, "body": "/zavod fix " + lateHead + " fixture_late_missing"})
+			}
 			if tc == "partial_response" {
 				notes = append(notes, map[string]any{"id": 2, "author": map[string]int{"id": 17}, "body": "/zavod fix " + mr.SHA + " add missing.txt"})
 			}
@@ -248,6 +284,30 @@ func testRepublish(t *testing.T, tc string) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	var draftAttempts atomic.Int32
+	var armed, hit atomic.Bool
+	if inject && point != "blocker" {
+		s.Fault = func(p string, e fault.Edge) error {
+			if armed.Load() && p == point && string(e) == edge && hit.CompareAndSwap(false, true) {
+				return errors.New("interrupted write")
+			}
+			return nil
+		}
+	}
+	if tc == "cancel_retry" || tc == "cancel_background" || tc == "cancel_lost" {
+		failAt := fault.Before
+		if tc == "cancel_lost" {
+			failAt = fault.After
+		}
+		s.Fault = func(point string, edge fault.Edge) error {
+			if point == "gitlab.draft" && edge == failAt {
+				if draftAttempts.Add(1) == 1 {
+					return errors.New("temporarily unavailable")
+				}
+			}
+			return nil
+		}
+	}
 	svc := control.New(ctx, s)
 	in := contract.CreateRun{OperationID: contract.ID(), Key: "PUB-1", Repo: checkout, Base: "main", Task: requirement, Profile: p}
 	if strings.HasPrefix(tc, "requirements") {
@@ -277,12 +337,90 @@ func testRepublish(t *testing.T, tc string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go svc.Loop()
+	insertBlocker := func(id string) error {
+		return s.Update(ctx, id, func(r *contract.Run) error {
+			r.Ledger = map[string]contract.Resolution{"major": {Finding: contract.Finding{ID: "major"}, Decision: contract.Decision{FindingID: "major", Verdict: "confirmed"}, Stage: "code_review", Status: "open"}}
+			return nil
+		})
+	}
+	if inject {
+		svc.Engine.Execute(ctx, receipt.RunID)
+	} else {
+		go svc.Loop()
+	}
 	defer svc.Shutdown()
 	local := waitRun(t, ctx, s, receipt.RunID, "verified_local")
+	if point == "blocker" {
+		if edge == "local" {
+			if err := insertBlocker(local.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Update(ctx, local.ID, func(r *contract.Run) error { r.Status = "queued"; r.VerifiedAt = ""; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			svc.Engine.Execute(ctx, local.ID)
+			r, err := s.Get(ctx, local.ID)
+			if err != nil || r.Status != "attention_required" || r.Stop == nil || r.Stop.Category != "evidence_stale" || r.VerifiedAt != "" || !r.Ledger["major"].Pending() {
+				t.Fatalf("local accepted blocker: %s %+v %v", r.Status, r.Stop, err)
+			}
+			return
+		}
+		verify := svc.Engine.Publication.BeforeReady
+		svc.Engine.Publication.BeforeReady = func(ctx context.Context, r contract.Run) error {
+			if (edge == "delivered") == r.Publication.Ready && hit.CompareAndSwap(false, true) {
+				if err := insertBlocker(r.ID); err != nil {
+					return err
+				}
+			}
+			return verify(ctx, r)
+		}
+	}
 	a := contract.Action{OperationID: contract.ID(), ExpectedRevision: local.Revision, Action: "publish"}
 	if _, err = svc.Action(ctx, local.ID, a); err != nil {
 		t.Fatal(err)
+	}
+	if inject {
+		armed.Store(true)
+		execute := func() contract.Run {
+			svc.Engine.Execute(ctx, local.ID)
+			r, err := s.Get(ctx, local.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r
+		}
+		r := execute()
+		if !hit.Load() {
+			t.Fatalf("missed %s %s: %s %+v", point, edge, r.Status, r.Stop)
+		}
+		if point == "blocker" {
+			mu.Lock()
+			defer mu.Unlock()
+			if r.Status != "attention_required" || r.Stop == nil || r.Stop.Category != "evidence_stale" || !r.Ledger["major"].Pending() || mr == nil || !mr.Draft || r.Publication.Ready || readyWrites != map[string]int{"ready": 0, "delivered": 1}[edge] || r.Gates["publication"].SHA != "" {
+				t.Fatalf("unsafe %s: status=%s stop=%+v writes=%d MR=%+v", edge, r.Status, r.Stop, readyWrites, mr)
+			}
+			return
+		}
+		if r.Status != "delivered" {
+			mu.Lock()
+			exposed := mr != nil && !mr.Draft
+			mu.Unlock()
+			if exposed || r.Status != "attention_required" {
+				t.Fatalf("unsafe stop: %s exposed=%t %+v", r.Status, exposed, r.Stop)
+			}
+			a := contract.Action{OperationID: contract.ID(), ExpectedRevision: r.Revision, Action: "resume"}
+			a.Params.Reason = "retry after fault"
+			if _, err := svc.Action(ctx, r.ID, a); err != nil {
+				t.Fatal(err)
+			}
+			r = execute()
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Status != "delivered" || created != 1 || mr == nil || mr.Draft || mr.SHA != r.CandidateSHA || !r.Publication.Ready || r.Publication.ReadyPending || r.Gates["publication"].SHA != mr.SHA {
+			t.Fatalf("recovery %s %+v created=%d MR=%+v", r.Status, r.Stop, created, mr)
+		}
+		return
 	}
 	stopped := waitRun(t, ctx, s, local.ID, "attention_required")
 	if !strings.Contains(stopped.Stop.Message, "outcome_unknown") {
@@ -317,11 +455,34 @@ func testRepublish(t *testing.T, tc string) {
 		}
 		mr.MergeStatus = "mergeable"
 		mu.Unlock()
-		if tc == "cancel_pending" {
+		if cancelCase {
 			a = contract.Action{OperationID: contract.ID(), ExpectedRevision: parked.Revision, Action: "cancel"}
 			a.Params.Reason = "stop waiting"
-			if _, err = svc.Action(ctx, local.ID, a); err != nil {
+			receipt, err := svc.Action(ctx, local.ID, a)
+			if tc == "cancel_retry" || tc == "cancel_background" {
+				if err == nil {
+					t.Fatal("missing failed compensation")
+				}
+				if tc == "cancel_background" {
+					for {
+						cur, err := s.Get(ctx, local.ID)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !cur.Publication.ReadyPending {
+							break
+						}
+						time.Sleep(20 * time.Millisecond)
+					}
+				}
+				receipt, err = svc.Action(ctx, local.ID, a)
+			}
+			if err != nil {
 				t.Fatal(err)
+			}
+			cur, err := s.Get(ctx, local.ID)
+			if err != nil || cur.Revision != receipt.Revision || receipt.Run.Publication.ReadyPending || draftAttempts.Load() != map[string]int32{"cancel_retry": 2, "cancel_background": 2, "cancel_lost": 1}[tc] {
+				t.Fatalf("cancel receipt=%d state=%d draft attempts=%d error=%v", receipt.Revision, cur.Revision, draftAttempts.Load(), err)
 			}
 		} else if err = s.Update(ctx, local.ID, func(cur *contract.Run) error {
 			cur.NextPoll = time.Now().UnixMilli()
@@ -335,18 +496,25 @@ func testRepublish(t *testing.T, tc string) {
 	}
 	if pending || child {
 		want := "attention_required"
-		if tc == "cancel_pending" {
+		if cancelCase {
 			want = "cancelled"
 		}
 		halted := waitRun(t, ctx, s, local.ID, want)
 		mu.Lock()
 		defer mu.Unlock()
-		category := map[string]string{"late_source": "evidence_stale", "requirements_late": "requirements_changed", "timeout": "ci_timeout", "cancel_pending": "cancelled", "requirements_child_retry": "evidence_stale"}[tc]
+		category := map[string]string{"late_source": "evidence_stale", "requirements_late": "requirements_changed", "timeout": "ci_timeout", "cancel_pending": "cancelled", "cancel_lost": "cancelled", "cancel_background": "cancelled", "cancel_retry": "cancelled", "requirements_child_retry": "evidence_stale"}[tc]
 		if halted.Stop == nil || halted.Stop.Category != category || halted.Publication.Ready || halted.Publication.ReadyPending || !mr.Draft || readyWrites != 1 || halted.Gates["publication"].SHA != "" {
 			t.Fatalf("unsafe delivery: stop=%+v draft=%t writes=%d publication=%+v", halted.Stop, mr.Draft, readyWrites, halted.Publication)
 		}
 		if child && (!changed || currentCI != "success" || !strings.Contains(halted.Stop.Message, "Required CI jobs changed")) {
 			t.Fatalf("wrong CI failure: %+v", halted.Stop)
+		}
+		if cancelCase {
+			resume := contract.Action{OperationID: contract.ID(), ExpectedRevision: halted.Revision, Action: "resume"}
+			resume.Params.Reason = "continue after recovery"
+			if _, err = svc.Action(ctx, local.ID, resume); err != nil {
+				t.Fatal(err)
+			}
 		}
 		return
 	}
@@ -420,6 +588,15 @@ func testRepublish(t *testing.T, tc string) {
 		want = "delivered"
 	}
 	after := waitRun(t, ctx, s, local.ID, want)
+	if lateCase {
+		mu.Lock()
+		defer mu.Unlock()
+		head, err := workspace.Git(ctx, remote, "rev-parse", "refs/heads/"+after.Branch)
+		if err != nil || head != delivered.CandidateSHA || lateHead != head || after.Stop == nil || after.Stop.Category != "clarification_required" || !mr.Draft || after.Publication.Ready || len(after.Notes) != 2 || !after.Notes[1].Pending || !strings.Contains(after.Notes[1].Text, "fixture_late_missing") || after.FeedbackRounds != 2 {
+			t.Fatalf("lost late feedback: head=%s err=%v stop=%+v notes=%+v", head, err, after.Stop, after.Notes)
+		}
+		return
+	}
 	if tc == "noop" {
 		if after.CandidateSHA != delivered.CandidateSHA || after.Stop == nil || after.Stop.Category != "clarification_required" || after.Publication.Ready || len(after.Notes) != 1 || !after.Notes[0].Pending {
 			t.Fatalf("unchanged repair lost: %+v %+v", after.Stop, after.Notes)

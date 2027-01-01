@@ -12,11 +12,13 @@ import (
 	"time"
 
 	"reviewloop/internal/contract"
+	"reviewloop/internal/fault"
 	"reviewloop/internal/process"
 	"reviewloop/internal/workspace"
 )
 
 type Tools struct {
+	fault   fault.Hook
 	request Request
 	calls   int
 }
@@ -84,10 +86,23 @@ func (t *Tools) Call(ctx context.Context, id, name string, args []byte) (string,
 	}
 	saved.Digest = digest
 	data, _ := json.Marshal(saved)
-	if err := process.Atomic(path, data, 0600); err != nil {
+	if err := t.fault.Do("tool.intent", func() error { return process.Atomic(path, data, 0600) }); err != nil {
 		return "", err
 	}
-	result, err := t.execute(ctx, name, args)
+	var result string
+	var err error
+	switch name {
+	case "write_file", "exec", "apply_patch":
+		// A lost reply leaves the intent incomplete. Replays must not run it twice.
+		if interrupted := t.fault.Do("tool."+name, func() error {
+			result, err = t.execute(ctx, name, args)
+			return nil
+		}); interrupted != nil {
+			return "", interrupted
+		}
+	default:
+		result, err = t.execute(ctx, name, args)
+	}
 	if err != nil {
 		result = "ERROR: " + err.Error()
 	}
@@ -97,7 +112,7 @@ func (t *Tools) Call(ctx context.Context, id, name string, args []byte) (string,
 	saved.Result = result
 	saved.Done = true
 	data, _ = json.Marshal(saved)
-	if err := process.Atomic(path, data, 0600); err != nil {
+	if err := t.fault.Do("tool.result", func() error { return process.Atomic(path, data, 0600) }); err != nil {
 		return "", err
 	}
 	return result, nil
