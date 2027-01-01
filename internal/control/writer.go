@@ -49,7 +49,7 @@ func currentEffect(r contract.Run, e store.JiraEvent) bool {
 	case "link":
 		return r.Publication != nil && strconv.Itoa(r.Publication.MRIID) == e.Ref
 	case "review", "done":
-		return r.Status == "delivered" && r.Publication != nil && r.Publication.Ready && r.CandidateSHA == e.Ref && r.Publication.CandidateSHA == e.Ref && r.Gates["publication"].SHA == e.Ref
+		return r.Status == "delivered" && r.Publication != nil && r.CandidateSHA == e.Ref && r.Publication.CandidateSHA == e.Ref && r.Gates["publication"].SHA == e.Ref
 	}
 	return false
 }
@@ -62,8 +62,17 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 	finish := func(state, detail string, wait time.Duration) error {
 		return s.Store.FinishJira(ctx, e, state, detail, wait)
 	}
-	if !currentEffect(r, e) {
+	transition := e.Kind == "review" || e.Kind == "done"
+	inactive := func(run contract.Run) error {
+		// Refresh and revalidation temporarily withdraw the delivery gate.
+		if transition && run.Publish && run.CandidateSHA == e.Ref &&
+			run.Status != "cancelled" && run.Status != "failed" && run.Status != "already_fixed" {
+			return finish("pending", "awaiting delivery verification", 30*time.Second)
+		}
 		return finish("skipped", "superseded", 0)
+	}
+	if !currentEffect(r, e) {
+		return inactive(r)
 	}
 	var w source.WriteRoute
 	for _, v := range s.Writers {
@@ -94,7 +103,8 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 		}
 		return finish("pending", fmt.Sprintf("retry after %T", cause), delay)
 	}
-	if e.Kind == "done" || e.Kind == "review" {
+	merged := false
+	if transition {
 		state, err := s.Engine.Publication.CheckMerge(ctx, r)
 		if err != nil {
 			return retry(err)
@@ -105,7 +115,13 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 		if state != "merged" && state != "opened" {
 			return retry(errors.New("unknown MR state"))
 		}
-		if e.Kind == "done" && state != "merged" {
+		// A merged MR cannot pass an open-MR refresh. CheckMerge has
+		// independently verified the delivery's MR identity and exact SHA.
+		merged = state == "merged"
+		if !merged && !r.Publication.Ready {
+			return inactive(r)
+		}
+		if e.Kind == "done" && !merged {
 			return finish("pending", "awaiting merge", time.Minute)
 		}
 	}
@@ -126,8 +142,8 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 	if err != nil {
 		return err
 	}
-	if !currentEffect(fresh, e) {
-		return finish("skipped", "superseded", 0)
+	if !currentEffect(fresh, e) || (transition && !merged && !fresh.Publication.Ready) {
+		return inactive(fresh)
 	}
 	if err = s.Store.PostingJira(ctx, e, true); err != nil {
 		return err

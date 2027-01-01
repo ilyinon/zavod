@@ -2,11 +2,13 @@ package publication
 
 import (
 	"context"
+	"fmt"
 	"net/http"
-	"reviewloop/internal/contract"
 	"strings"
 	"testing"
 	"time"
+
+	"reviewloop/internal/contract"
 )
 
 func TestFeedbackAuthorizedCurrentAndUnique(t *testing.T) {
@@ -100,5 +102,62 @@ func TestPlainFeedback(t *testing.T) {
 		if !n.Suggestion {
 			t.Fatal(n)
 		}
+	}
+}
+
+func TestFeedbackBatches(t *testing.T) {
+	c, r, _, _ := fixtureClient(t, false)
+	r.Profile.GitLab.ReviewerIDs = []int{17}
+	r.Publication.CandidateSHA = r.CandidateSHA
+	count := 17
+	orig := c.HTTP.Transport
+	c.HTTP.Transport = fixtureTransport(func(q *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(q.URL.Path, "/discussions") {
+			return orig.RoundTrip(q)
+		}
+		notes := []map[string]any{}
+		for i := range count {
+			note := map[string]any{"id": i + 1, "author": map[string]int{"id": 17}, "body": "/zavod fix " + r.CandidateSHA + " handle nil"}
+			note["body"] = fmt.Sprint(note["body"], i)
+			notes = append(notes, note)
+		}
+		return auditReply(t, []any{map[string]any{"id": "abc", "notes": notes}})
+	})
+	commands, err := c.Feedback(context.Background(), r)
+	if err != nil || len(commands) != 17 || commands[16].ID != 17 || commands[16].Suggestion {
+		t.Fatal(commands, err)
+	}
+	r.Profile.GitLab.Feedback.Mode = "suggest"
+	for _, size := range []int{16, 1} {
+		notes, err := c.Feedback(context.Background(), r)
+		if err != nil || len(notes) != size {
+			t.Fatal(len(notes), err)
+		}
+		for _, n := range notes {
+			if n.ID != len(r.Notes)+1 || !n.Suggestion {
+				t.Fatal(n)
+			}
+			r.Notes = append(r.Notes, n)
+		}
+	}
+	if _, err := c.Feedback(context.Background(), r); err == nil {
+		t.Fatal("replayed")
+	}
+	count = 129
+	r.Notes = nil
+	r.Profile.GitLab.Feedback.Mode = "commands"
+	first, err := c.Feedback(context.Background(), r)
+	if err != nil || len(first) != 16 {
+		t.Fatal(len(first), err)
+	}
+	for _, n := range first {
+		if !n.Suggestion {
+			t.Fatal("premature repair", n)
+		}
+	}
+	r.Notes = first
+	rest, err := c.Feedback(context.Background(), r)
+	if err != nil || len(rest) != 113 || rest[0].ID != 17 || rest[112].Suggestion {
+		t.Fatal(len(rest), err)
 	}
 }

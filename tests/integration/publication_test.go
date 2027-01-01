@@ -22,6 +22,12 @@ import (
 )
 
 func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
+	for _, tc := range []string{"missing_job", "closed", "deleted", "stale_list", "open"} {
+		t.Run(tc, func(t *testing.T) { testRepublish(t, tc) })
+	}
+}
+
+func testRepublish(t *testing.T, tc string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	source := repo(t)
@@ -45,6 +51,7 @@ func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
 	var mr *publication.MR
 	created := 0
 	missingJob := false
+	repairing := false
 	var origin string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/git/") {
@@ -74,7 +81,17 @@ func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"commit": map[string]string{"id": sha}})
 		case path == "/projects/42/merge_requests" && r.Method == "GET":
-			if mr == nil {
+			if repairing && mr != nil && mr.State == "opened" {
+				if tc == "closed" || tc == "deleted" {
+					if _, e := workspace.Git(ctx, remote, "update-ref", "-d", "refs/heads/"+mr.Source); e != nil {
+						t.Error(e)
+					}
+				}
+				if tc == "closed" {
+					mr.State = "closed"
+				}
+			}
+			if mr == nil || mr.State != "opened" {
 				fmt.Fprint(w, `[]`)
 			} else {
 				_ = json.NewEncoder(w).Encode([]publication.MR{*mr})
@@ -105,7 +122,20 @@ func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
 			mr.MergeStatus = "mergeable"
 			_ = json.NewEncoder(w).Encode(mr)
 		case path == "/projects/42/merge_requests/11":
+			if repairing && tc == "stale_list" {
+				mr.State = "closed"
+			}
+			if repairing && tc == "open" {
+				sha, e := workspace.Git(ctx, remote, "rev-parse", "refs/heads/"+mr.Source)
+				if e != nil {
+					t.Error(e)
+				}
+				mr.SHA = sha
+			}
 			_ = json.NewEncoder(w).Encode(mr)
+		case path == "/projects/42/merge_requests/11/discussions":
+			repairing = true
+			_ = json.NewEncoder(w).Encode([]any{map[string]any{"id": "abc", "notes": []any{map[string]any{"id": 1, "author": map[string]int{"id": 17}, "body": "/zavod fix " + mr.SHA + " fixture_postreview"}}}})
 		case path == "/projects/42/merge_requests/11/pipelines":
 			_ = json.NewEncoder(w).Encode([]publication.Pipeline{{ID: 25, SHA: mr.SHA, Ref: mr.Source, Status: "success", Source: "push"}})
 		case path == "/projects/42/pipelines/25":
@@ -127,7 +157,7 @@ func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
 	origin = server.URL
 	t.Setenv("GITLAB_FIXTURE_TOKEN", "gitlab-fixture-secret")
 	p := profile(t)
-	p.GitLab = &contract.GitLab{BaseURL: server.URL, ProjectID: 42, AuthEnv: "GITLAB_FIXTURE_TOKEN", TargetBranch: "main", RequiredJobs: []string{"unit", "lint"}, PipelineKind: "branch", TargetPolicy: "require_same_target"}
+	p.GitLab = &contract.GitLab{BaseURL: server.URL, ProjectID: 42, AuthEnv: "GITLAB_FIXTURE_TOKEN", TargetBranch: "main", RequiredJobs: []string{"unit", "lint"}, PipelineKind: "branch", TargetPolicy: "require_same_target", ReviewerIDs: []int{17}}
 	s, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -161,17 +191,47 @@ func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
 	if count != 1 || delivered.Publication == nil || !delivered.Publication.Ready {
 		t.Fatalf("duplicate or unverified publication count %d", count)
 	}
-	mu.Lock()
-	missingJob = true
-	mu.Unlock()
-	ok, err := svc.Engine.Publication.Observe(ctx, delivered, false)
-	if err != nil {
+	if tc == "missing_job" {
+		mu.Lock()
+		missingJob = true
+		mu.Unlock()
+		ok, err := svc.Engine.Publication.Observe(ctx, delivered, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			t.Fatal("missing required job accepted")
+		}
+		if delivered.Publication.PipelineID != 25 {
+			t.Fatal("wrong pipeline " + strconv.Itoa(delivered.Publication.PipelineID))
+		}
+		return
+	}
+	a = contract.Action{OperationID: contract.ID(), ExpectedRevision: delivered.Revision, Action: "feedback"}
+	if _, err = svc.Action(ctx, local.ID, a); err != nil {
 		t.Fatal(err)
 	}
-	if ok {
-		t.Fatal("missing required job accepted")
+	want := "attention_required"
+	if tc == "open" {
+		want = "delivered"
 	}
-	if delivered.Publication.PipelineID != 25 {
-		t.Fatal("wrong pipeline " + strconv.Itoa(delivered.Publication.PipelineID))
+	after := waitRun(t, ctx, s, local.ID, want)
+	if after.CandidateSHA == delivered.CandidateSHA {
+		t.Fatal("expected new candidate")
+	}
+	sha, e := workspace.Git(ctx, remote, "rev-parse", "--verify", "refs/heads/"+after.Branch)
+	switch tc {
+	case "closed", "deleted":
+		if e == nil || after.Stop.Category != "evidence_stale" {
+			t.Fatalf("deleted branch recreated: %s stop=%+v", sha, after.Stop)
+		}
+	case "stale_list":
+		if e != nil || sha != delivered.CandidateSHA {
+			t.Fatal("updated closed MR", sha, e)
+		}
+	case "open":
+		if e != nil || sha != after.CandidateSHA || !after.Publication.Ready {
+			t.Fatal("repair not delivered", sha, e)
+		}
 	}
 }

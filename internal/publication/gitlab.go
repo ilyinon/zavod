@@ -172,7 +172,12 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 	}
 	p.TargetSHA = target
 	var existing []MR
-	query := "?scope=all&state=opened&source_branch=" + url.QueryEscape(r.Branch) + "&target_branch=" + url.QueryEscape(g.TargetBranch)
+	state := "opened"
+	if !newPublication && p.MRIID == 0 {
+		// A lost create response may belong to an MR already closed or merged.
+		state = "all"
+	}
+	query := "?scope=all&state=" + state + "&source_branch=" + url.QueryEscape(r.Branch) + "&target_branch=" + url.QueryEscape(g.TargetBranch)
 	if err = c.request(ctx, g, "GET", projectPath(g)+"/merge_requests"+query, nil, &existing); err != nil {
 		return err
 	}
@@ -198,8 +203,25 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 	if newPublication && remote != "" {
 		return fmt.Errorf("source branch уже существует")
 	}
-	if remote != "" && remote != r.CandidateSHA && remote != p.CandidateSHA && remote != p.ExpectedRemoteSHA {
-		return fmt.Errorf("remote source branch изменилась: %s", remote)
+	// Only an unresolved push may still be at its recorded pre-push SHA.
+	if !newPublication && remote != p.CandidateSHA && !(p.Status == "intent" && remote == p.ExpectedRemoteSHA) {
+		return contract.Fail("evidence_stale", "remote source branch changed or disappeared")
+	}
+	if p.MRIID != 0 {
+		if len(existing) != 1 || remote == "" {
+			return contract.Fail("evidence_stale", "published MR is no longer open or its branch disappeared")
+		}
+		if remote != r.CandidateSHA {
+			prior := r
+			prior.CandidateSHA = remote
+			mr, err := c.readMR(ctx, prior, p)
+			if err != nil {
+				return err
+			}
+			if p.MRURL != "" && mr.URL != p.MRURL {
+				return contract.Fail("evidence_stale", "published MR URL changed")
+			}
+		}
 	}
 	if p.CandidateSHA != r.CandidateSHA {
 		p.OperationID = contract.ID()

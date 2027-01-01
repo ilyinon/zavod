@@ -49,6 +49,7 @@ func Open(dir string) (*Store, error) {
 	_, err = db.Exec(`
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS runs_status ON runs(json_extract(CAST(data AS TEXT), '$.status'));
+CREATE INDEX IF NOT EXISTS runs_issue ON runs(rtrim(json_extract(CAST(data AS TEXT),'$.profile.sources.jira.url'),'/'),json_extract(CAST(data AS TEXT),'$.documents[0].id'));
 CREATE TABLE IF NOT EXISTS jira_outbox(id INTEGER PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(id),kind TEXT NOT NULL,ref TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,posted INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0,detail TEXT NOT NULL DEFAULT '',UNIQUE(run_id,kind,ref));
 CREATE INDEX IF NOT EXISTS jira_due ON jira_outbox(state,next_at);
 CREATE TABLE IF NOT EXISTS issue_claims(source_id TEXT NOT NULL,issue_id TEXT NOT NULL,generation INTEGER NOT NULL,run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),day TEXT NOT NULL,PRIMARY KEY(source_id,issue_id,generation));
@@ -104,6 +105,11 @@ func event(ctx context.Context, tx *sql.Tx, scope string, revision int64, kind s
 	return err
 }
 func writeRun(ctx context.Context, tx *sql.Tx, r *contract.Run, kind string) error {
+	if kind == "run.created" || kind == "control.applied" && r.Status == "queued" {
+		if err := checkRunIssue(ctx, tx, r); err != nil {
+			return err
+		}
+	}
 	r.Clock = r.Clock.At(time.Now().UnixMilli())
 	r.Clock.State = ""
 	switch r.Status {

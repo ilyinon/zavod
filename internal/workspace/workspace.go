@@ -106,6 +106,39 @@ func Prepare(ctx context.Context, runDir string, r contract.Run) error {
 	}
 	return process.Atomic(filepath.Join(runDir, "owner"), []byte(r.ID), 0600)
 }
+
+// CheckCheckout copies committed objects only. Keep the verification index,
+// config and writable files independent of the author's checkout.
+func CheckCheckout(ctx context.Context, runDir string, r contract.Run) (string, error) {
+	dir, err := os.MkdirTemp(runDir, "verify-")
+	if err != nil {
+		return "", err
+	}
+	if _, err = Git(ctx, runDir, "clone", "--no-hardlinks", "--single-branch", "--branch", r.Branch, "--", filepath.Join(runDir, "work"), dir); err == nil {
+		_, err = Git(ctx, dir, "remote", "remove", "origin")
+	}
+	if err == nil {
+		err = Clean(ctx, dir, r.CandidateSHA, r.Branch)
+	}
+	if err != nil {
+		os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
+func SameTree(ctx context.Context, work, base, candidate string) (bool, error) {
+	a, err := Git(ctx, work, "rev-parse", "--verify", base+"^{tree}")
+	if err != nil {
+		return false, err
+	}
+	b, err := Git(ctx, work, "rev-parse", "--verify", candidate+"^{tree}")
+	if err != nil {
+		return false, err
+	}
+	return a == b, nil
+}
+
 func Clean(ctx context.Context, work, sha, branch string) error {
 	head, err := Git(ctx, work, "rev-parse", "HEAD")
 	if err != nil {

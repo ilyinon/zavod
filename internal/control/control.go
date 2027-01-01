@@ -16,6 +16,7 @@ import (
 
 	"reviewloop/internal/contract"
 	"reviewloop/internal/process"
+	"reviewloop/internal/publication"
 	"reviewloop/internal/review"
 	runengine "reviewloop/internal/run"
 	"reviewloop/internal/source"
@@ -274,13 +275,15 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 				limit = 4
 			}
 			var actionable []contract.Note
+			remaining := publication.MaxRepairBytes
 			for _, n := range notes {
-				if limit > 0 && r.FeedbackRounds >= limit && !n.Suggestion {
+				if !n.Suggestion && (len(n.Text) > remaining || limit > 0 && r.FeedbackRounds >= limit) {
 					n.Suggestion = true
 					n.Category = "repair_limit"
 				}
 				r.Notes = append(r.Notes, n)
 				if !n.Suggestion {
+					remaining -= len(n.Text)
 					actionable = append(actionable, n)
 				}
 			}
