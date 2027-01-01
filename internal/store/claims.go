@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
+
+	"reviewloop/internal/contract"
 )
 
 var ErrClaimed = errors.New("issue already claimed")
@@ -17,6 +20,33 @@ type queryRow interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
+// Share admission across manual, batch and scheduled runs, including
+// those created before the scheduler was enabled. Only the scheduler
+// consumes daily capacity and records explicit requeue generations.
+func checkIssue(ctx context.Context, q queryRow, source, issue, exclude string, includeCompleted bool) error {
+	var exists bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs
+ WHERE rtrim(json_extract(CAST(data AS TEXT),'$.profile.sources.jira.url'),'/')=?
+ AND json_extract(CAST(data AS TEXT),'$.documents[0].id')=? AND id<>?
+ AND json_extract(CAST(data AS TEXT),'$.status') NOT IN ('cancelled','failed')
+ AND (? OR json_extract(CAST(data AS TEXT),'$.status') NOT IN ('delivered','verified_local','already_fixed')))`,
+		strings.TrimRight(source, "/"), issue, exclude, includeCompleted).Scan(&exists)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return ErrClaimed
+	}
+	return nil
+}
+
+func checkRunIssue(ctx context.Context, q queryRow, r *contract.Run) error {
+	if r.Profile.Sources == nil || len(r.Documents) == 0 || r.Documents[0].ID == "" {
+		return nil
+	}
+	return checkIssue(ctx, q, r.Profile.Sources.Jira.URL, r.Documents[0].ID, r.ID, false)
+}
+
 func checkClaim(ctx context.Context, q queryRow, c Claim) error {
 	var exists bool
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM issue_claims i JOIN runs r ON r.id=i.run_id WHERE i.source_id=? AND i.issue_id=? AND (i.generation>=? OR json_extract(CAST(r.data AS TEXT),'$.status') NOT IN ('cancelled','delivered','verified_local','already_fixed')))`, c.Source, c.Issue, c.Generation).Scan(&exists); err != nil {
@@ -24,6 +54,9 @@ func checkClaim(ctx context.Context, q queryRow, c Claim) error {
 	}
 	if exists {
 		return ErrClaimed
+	}
+	if err := checkIssue(ctx, q, c.Source, c.Issue, "", c.Generation == 0); err != nil {
+		return err
 	}
 	var daily, queued int
 	if err := q.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM issue_claims WHERE day=date('now')), (SELECT count(*) FROM runs WHERE json_extract(CAST(data AS TEXT),'$.status')='queued' AND json_extract(CAST(data AS TEXT),'$.scheduled')=1)`).Scan(&daily, &queued); err != nil {

@@ -143,11 +143,33 @@ func TestJiraOutbox(t *testing.T) {
 	}
 	work("link")
 	work("link")
+	delivered, err := db.Get(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.Action(ctx, r.ID, contract.Action{OperationID: contract.ID(), ExpectedRevision: delivered.Revision, Action: "refresh_remote"}); err != nil {
+		t.Fatal(err)
+	}
+	work("review")
+	eventsDuringRefresh, err := db.JiraStatus(ctx, r.ID)
+	if err != nil || len(eventsDuringRefresh) != 5 || eventsDuringRefresh[3].State != "pending" || eventsDuringRefresh[4].State != "pending" || status != 2 {
+		t.Fatal(eventsDuringRefresh, status, err)
+	}
+	if err = db.Update(ctx, r.ID, func(cur *contract.Run) error { cur.Status = "delivered"; cur.RefreshOnly = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
 	work("review")
 	work("review")
 	work("done")
 	if len(links) != 1 || status != 3 || posts != 4 {
 		t.Fatal(status, links, posts)
+	}
+	if err = db.Update(ctx, r.ID, func(cur *contract.Run) error { cur.Publication.Ready = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	work("done")
+	if status != 3 {
+		t.Fatal("unmerged issue closed")
 	}
 	state = "merged"
 	work("done")

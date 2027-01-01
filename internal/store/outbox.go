@@ -22,7 +22,9 @@ func enqueueJira(ctx context.Context, tx *sql.Tx, r contract.Run) error {
 		return nil
 	}
 	add := func(kind, ref string) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO jira_outbox(run_id,kind,ref) VALUES(?,?,?) ON CONFLICT(run_id,kind,ref) DO NOTHING`, r.ID, kind, ref)
+		_, err := tx.ExecContext(ctx, `INSERT INTO jira_outbox(run_id,kind,ref) VALUES(?,?,?) ON CONFLICT(run_id,kind,ref)
+ DO UPDATE SET state='pending',detail='',next_at=0
+ WHERE excluded.kind IN ('review','done') AND state='skipped' AND detail='superseded'`, r.ID, kind, ref)
 		return err
 	}
 	if r.Status == "running" && r.Phase == "implement" && (!r.Profile.HumanValidatePlan || r.Gates["human_plan"].Target == r.PlanVersion) && (!r.Bugfix || r.RegressionProof != "") {

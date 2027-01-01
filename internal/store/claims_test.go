@@ -70,3 +70,43 @@ func TestAtomicClaim(t *testing.T) {
 		t.Fatal("daily capacity")
 	}
 }
+
+func TestManualAndScheduledClaimRace(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	claim := Claim{Source: "https://jira.example", Issue: "42", Queued: 5, Daily: 5}
+	create := func(c *Claim) error {
+		r := contract.Run{ID: contract.ID(), Status: "queued", Documents: []contract.Document{{ID: "42"}}}
+		r.Profile.Sources = &contract.Sources{Jira: contract.Endpoint{URL: claim.Source + "/"}}
+		_, err := db.CreateWithClaim(ctx, r, contract.ID(), "test", nil, c)
+		return err
+	}
+	results := make(chan error, 2)
+	go func() { results <- create(nil) }()
+	go func() { results <- create(&claim) }()
+	a, b := <-results, <-results
+	if a == nil {
+		a, b = b, a
+	}
+	if !errors.Is(a, ErrClaimed) || b != nil {
+		t.Fatal(a, b)
+	}
+	runs, err := db.Queue(ctx)
+	if err != nil || len(runs) != 1 {
+		t.Fatal(err, len(runs))
+	}
+	if err = db.Update(ctx, runs[0].Run.ID, func(r *contract.Run) error { r.Status = "delivered"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(create(&claim), ErrClaimed) {
+		t.Fatal("completed issue admitted without requeue")
+	}
+	claim.Generation++
+	if err = create(&claim); err != nil {
+		t.Fatal(err)
+	}
+}

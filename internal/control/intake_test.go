@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"reviewloop/internal/contract"
+	"reviewloop/internal/source"
 	"reviewloop/internal/store"
 	"reviewloop/internal/workspace"
 )
@@ -25,6 +27,10 @@ func (f *searchFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 func TestJQLIntake(t *testing.T) {
+	t.Run("scheduler", func(t *testing.T) { testIntakeOrder(t, false) })
+	t.Run("manual", func(t *testing.T) { testIntakeOrder(t, true) })
+}
+func testIntakeOrder(t *testing.T, manualFirst bool) {
 	ctx := context.Background()
 	orig := http.DefaultTransport
 	defer func() { http.DefaultTransport = orig }()
@@ -57,6 +63,21 @@ func TestJQLIntake(t *testing.T) {
 	if err = svc.Intake.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	manual := func() error {
+		docs, err := source.Load(ctx, *p.Profile.Sources, "TEST-1")
+		if err != nil {
+			return err
+		}
+		in := contract.CreateRun{Key: "TEST-1", Repo: p.Repo, Base: p.Base, Task: docs[0].Body, TaskSource: docs[0].URL, Documents: docs, Profile: p.Profile}
+		in.OperationID = source.Operation(in)
+		_, err = svc.Create(ctx, in)
+		return err
+	}
+	if manualFirst {
+		if err = manual(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for range 2 {
 		if err = svc.scan(ctx, p); err != nil {
 			t.Fatal(err)
@@ -65,9 +86,18 @@ func TestJQLIntake(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(db.Dir, "intake.pause"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	svc.schedule()
+	if !manualFirst {
+		svc.schedule()
+	}
 	items, err := db.Queue(ctx)
-	if err != nil || len(items) != 1 || !items[0].Run.Scheduled || items[0].Run.Publish || fixture.fetched != 1 || len(svc.active) != 0 {
+	if err != nil || len(items) != 1 || items[0].Run.Scheduled == manualFirst || items[0].Run.Publish || fixture.fetched != 1 || len(svc.active) != 0 {
 		t.Fatal(err, items, fixture.fetched)
+	}
+	if manualFirst {
+		if err = manual(); err != nil {
+			t.Fatal("idempotent replay", err)
+		}
+	} else if err = manual(); !errors.Is(err, store.ErrClaimed) {
+		t.Fatal("manual duplicate accepted", err)
 	}
 }
