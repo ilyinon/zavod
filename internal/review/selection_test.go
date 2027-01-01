@@ -76,7 +76,7 @@ func TestSkillRouting(t *testing.T) {
 		{"adjudicator", Signals{Task: "resource leak"}, "adjudicator resource_lifecycle"},
 		{"adjudicator", Signals{Task: "mutation testing"}, "adjudicator test_quality"},
 		{"test_generator", Signals{Task: "integration tests"}, "test_generator testing"},
-		{"author", Signals{Bugfix: true, MRFeedback: true, GitLab: true, ExtraContext: true}, "author self_review testing ponytail impact_analysis context_hygiene regression_first receiving_code_review mr_description"},
+		{"author", Signals{Bugfix: true, MRFeedback: true, GitLab: true, ExtraContext: true}, "author self_review testing ponytail impact_analysis context_hygiene regression_first receiving_code_review review_feedback_triage mr_description"},
 		{"planner", Signals{Task: "Исправь ошибку"}, "planner requirements_analysis codebase_exploration architecture ponytail impact_analysis regression_first"},
 		{"review_correctness", Signals{Paths: []string{"handler_test.go"}}, "review_correctness testing test_integrity go"},
 		{"adjudicator", Signals{Paths: []string{"go.mod"}}, "adjudicator go go_dependencies"},
@@ -135,7 +135,7 @@ func TestSkillSelectionIsBoundedAndDeterministic(t *testing.T) {
 		seen[m.Name] = true
 		layers[m.Layer]++
 	}
-	if layers["core"] != 5 || layers["domain"] != 5 || layers["event"] != 6 || want[11].Source != "import" || want[12].Name != "postgresql" || want[13].Name != "go" {
+	if layers["core"] != 5 || layers["domain"] != 5 || layers["event"] != 7 || want[12].Source != "import" || want[13].Name != "postgresql" || want[14].Name != "go" {
 		t.Fatal(want)
 	}
 	for range 100 {

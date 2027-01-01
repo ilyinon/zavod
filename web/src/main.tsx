@@ -827,7 +827,7 @@ function ActionForm({
         </p>
       )}
       {action === "feedback" && (
-        <p>Завод прочитает обсуждения MR и запустит исправление по новым командам разрешённых ревьюеров для текущего SHA. После проверок он обновит ветку MR.</p>
+        <p>Завод прочитает обсуждения MR. Режим профиля определяет, какие замечания попадут на ручное рассмотрение, а какие запустят исправление и обновление ветки.</p>
       )}
       {action === "accept" && (
         <>
@@ -1250,6 +1250,13 @@ function Publication({ run }: { run: Run }) {
   return (
     <>
       <h3>Готовность к доставке</h3>
+      {run.review_notes?.some(n => n.suggestion) && (
+        <details>
+          <summary>Замечания MR для ручного рассмотрения</summary>
+          {run.review_notes.filter(n => n.suggestion).map((n, index) =>
+            <p key={index}><code>#{n.note_id} · {n.head_sha.slice(0, 8)} · {n.category}</code> {n.text}</p>)}
+        </details>
+      )}
       <table>
         <tbody>
           {["plan", "checks", "code"].map((kind) => (

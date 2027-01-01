@@ -121,10 +121,12 @@ func TestRemoteRefreshKeepsEvidenceAndBudgets(t *testing.T) {
 }
 
 func TestFeedbackReopensOnce(t *testing.T) {
-	t.Run("manual", func(t *testing.T) { feedbackFixture(t, false) })
-	t.Run("watcher", func(t *testing.T) { feedbackFixture(t, true) })
+	t.Run("manual", func(t *testing.T) { feedbackFixture(t, false, "commands") })
+	t.Run("watcher", func(t *testing.T) { feedbackFixture(t, true, "commands") })
+	t.Run("suggest", func(t *testing.T) { feedbackFixture(t, true, "suggest") })
+	t.Run("limited", func(t *testing.T) { feedbackFixture(t, true, "trusted") })
 }
-func feedbackFixture(t *testing.T, auto bool) {
+func feedbackFixture(t *testing.T, auto bool, mode string) {
 	ctx := context.Background()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
@@ -139,7 +141,10 @@ func feedbackFixture(t *testing.T, auto bool) {
 	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", CandidateSHA: "candidate", Branch: "feature", Publish: true,
 		Publication: &contract.Publication{CandidateSHA: "candidate", Ready: true, MRIID: 11, UserID: 7, TargetSHA: "target"},
 		Gates:       map[string]contract.Gate{"checks": {}, "code": {}, "publication": {}, "plan": {}}}
-	r.Profile.GitLab = &contract.GitLab{BaseURL: "https://gitlab.fixture", ProjectID: 42, TargetBranch: "main", AuthEnv: "TEST_READBACK", ReviewerIDs: []int{12}, WatchSeconds: 15}
+	r.Profile.GitLab = &contract.GitLab{BaseURL: "https://gitlab.fixture", ProjectID: 42, TargetBranch: "main", AuthEnv: "TEST_READBACK", ReviewerIDs: []int{12}, WatchSeconds: 15, Feedback: contract.FeedbackPolicy{Mode: mode}}
+	if mode == "trusted" {
+		r.FeedbackRounds = 4
+	}
 	res, err := db.Create(ctx, r, contract.ID(), "original", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -162,6 +167,12 @@ func feedbackFixture(t *testing.T, auto bool) {
 	after, err := db.Get(ctx, r.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mode != "commands" {
+		if len(after.Notes) != 1 || !after.Notes[0].Suggestion || !after.Publication.Ready || after.Status != "delivered" || len(after.Gates) != 4 {
+			t.Fatal(after)
+		}
+		return
 	}
 	if rt.calls != 3 || after.Status != "queued" || after.Phase != "implement" || after.FeedbackSource != "mr_feedback" || len(after.Notes) != 1 || !strings.Contains(after.Feedback, "nil input") || after.Publication.Ready || len(after.Gates) != 1 || after.Publication.MRIID != 11 {
 		t.Fatalf("invalid feedback transition: %+v", after)
