@@ -121,7 +121,7 @@ func (e *Engine) complete(ctx context.Context, r contract.Run, finish func(*cont
 	}
 	if r.Publish {
 		if err := e.Publication.ConfirmDelivery(ctx, r); err != nil {
-			return err
+			return e.handleChangedRequirements(ctx, r, err)
 		}
 	}
 	return e.Store.Complete(ctx, r.ID, func(cur *contract.Run) error {

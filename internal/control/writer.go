@@ -108,10 +108,11 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 	}
 	merged := false
 	if transition {
-		state, err := s.Engine.Publication.CheckMerge(ctx, r)
+		mr, err := s.Engine.Publication.CheckMerge(ctx, r)
 		if err != nil {
 			return retry(err)
 		}
+		state := mr.State
 		if state == "closed" {
 			return finish("skipped", "closed without merge", 0)
 		}
@@ -121,7 +122,7 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 		// A merged MR cannot pass an open-MR refresh. CheckMerge has
 		// independently verified the delivery's MR identity and exact SHA.
 		merged = state == "merged"
-		if !merged && !r.Publication.Ready {
+		if !merged && (!r.Publication.Ready || !mr.Reviewable()) {
 			return inactive(r)
 		}
 		if e.Kind == "done" && !merged {
@@ -140,6 +141,20 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 	// workflow transitions blindly. Remote links have a stable globalId.
 	if e.Posted && e.Kind != "link" {
 		return retry(errors.New("awaiting write confirmation"))
+	}
+	// Jira transition discovery can take several requests. Recheck the
+	// current MR immediately before committing a Review POST intent.
+	if e.Kind == "review" && !merged {
+		mr, readErr := s.Engine.Publication.CheckMerge(ctx, r)
+		if readErr != nil {
+			return retry(readErr)
+		}
+		if mr.State == "closed" {
+			return finish("skipped", "closed without merge", 0)
+		}
+		if mr.State != "merged" && !mr.Reviewable() {
+			return inactive(r)
+		}
 	}
 	fresh, err := s.Store.Get(ctx, e.RunID)
 	if err != nil {
