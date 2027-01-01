@@ -332,7 +332,33 @@ func (c *Client) restoreDraft(ctx context.Context, r contract.Run, cause error) 
 		}
 		return fmt.Errorf("%w (Draft restoration unconfirmed: %v)", cause, err)
 	}
+	r.Publication.ReadyPending = false
 	return cause
+}
+
+// ReconcileDraft compensates only a controller-owned Ready PUT. The saved
+// intent survives a failed readback and is retried on restart.
+func (c *Client) ReconcileDraft(ctx context.Context, id string) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	r, err := c.Store.Get(cleanup, id)
+	if err != nil || r.Publication == nil || !r.Publication.ReadyPending || r.Status == "delivered" || r.RefreshOnly {
+		return err
+	}
+	if r.Profile.GitLab == nil || r.Publication.MRIID < 1 {
+		return contract.Fail("evidence_stale", "Missing MR identity for Draft recovery")
+	}
+	if err = c.restoreDraft(cleanup, r, nil); err != nil {
+		return err
+	}
+	return c.Store.Update(cleanup, id, func(cur *contract.Run) error {
+		if cur.Revision != r.Revision {
+			return contract.Fail("evidence_stale", "Run changed during Draft recovery")
+		}
+		cur.Publication.Ready = false
+		cur.Publication.ReadyPending = false
+		return nil
+	})
 }
 
 func (c *Client) checkTarget(ctx context.Context, g *contract.GitLab, expected string) error {
@@ -558,18 +584,18 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 			}
 			title := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(mr.Title, "Draft:"), "WIP:"))
 			if err = c.request(ctx, g, "PUT", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), map[string]any{"title": title}, nil); err != nil {
-				return false, c.restoreDraft(ctx, r, err)
+				return false, c.withholdDelivery(ctx, r, err)
 			}
 			ok, err := c.observe(ctx, r, ready, false)
 			if err != nil {
-				return false, c.restoreDraft(ctx, r, err)
+				return false, c.withholdDelivery(ctx, r, err)
 			}
 			return ok, nil
 		}
 		if !mergeAllowed(mr.MergeStatus) {
 			return false, fmt.Errorf("MR merge status: %s", mr.MergeStatus)
 		}
-		p.ReadyPending = false
+		// Keep the PUT intent until the delivery transaction commits.
 		p.Ready = true
 	}
 	if err = c.save(ctx, r.ID, p); err != nil {

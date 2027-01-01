@@ -310,22 +310,36 @@ func (c *Client) pipelineDetail(ctx context.Context, r contract.Run, expected Pi
 	return actual, nil
 }
 
+func (c *Client) confirmJobs(ctx context.Context, g *contract.GitLab, p *contract.Publication) error {
+	root := Pipeline{ID: p.PipelineID, Status: p.Status}
+	jobs, err := c.graph(ctx, g, root)
+	if err != nil {
+		return err
+	}
+	v := selectJobs(g, root, jobs)
+	if v.outcome != "passed" || !reflect.DeepEqual(v.evidence, p.Evidence) {
+		return contract.Fail("evidence_stale", "Required CI jobs changed during verification")
+	}
+	return nil
+}
+
 func (c *Client) confirmCI(ctx context.Context, r contract.Run, p *contract.Publication, recheckJobs bool) error {
 	g := r.Profile.GitLab
 	if recheckJobs {
-		root := Pipeline{ID: p.PipelineID, Status: p.Status}
-		jobs, err := c.graph(ctx, g, root)
-		if err != nil {
+		if err := c.confirmJobs(ctx, g, p); err != nil {
 			return err
-		}
-		v := selectJobs(g, root, jobs)
-		if v.outcome != "passed" || !reflect.DeepEqual(v.evidence, p.Evidence) {
-			return contract.Fail("evidence_stale", "Required CI jobs changed during verification")
 		}
 		// Check requirements after the potentially long job graph read.
 		// The latest pipeline and Git refs are checked after this callback.
 		if c.BeforeReady != nil {
 			if err := c.BeforeReady(ctx, r); err != nil {
+				return err
+			}
+		}
+		if len(r.Documents) > 0 {
+			// A downstream retry need not change the root pipeline. Re-read
+			// job identities and bridge paths after the external source reads.
+			if err := c.confirmJobs(ctx, g, p); err != nil {
 				return err
 			}
 		}

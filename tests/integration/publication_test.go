@@ -33,6 +33,12 @@ func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
 	}
 }
 
+func TestPendingDelivery(t *testing.T) {
+	for _, tc := range []string{"late_source", "requirements_late", "timeout", "cancel_pending", "requirements_child_retry"} {
+		t.Run(tc, func(t *testing.T) { testRepublish(t, tc) })
+	}
+}
+
 func testRepublish(t *testing.T, tc string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -62,6 +68,8 @@ func testRepublish(t *testing.T, tc string) {
 	changed := false
 	graphReads := 0
 	readyWrites := 0
+	pending := tc == "late_source" || tc == "requirements_late" || tc == "timeout" || tc == "cancel_pending"
+	child := tc == "requirements_child_retry"
 	requestText := "fixture_postreview"
 	if tc == "noop" {
 		requestText = "add missing.txt"
@@ -69,6 +77,17 @@ func testRepublish(t *testing.T, tc string) {
 	pipelineID := 25
 	currentCI := "success"
 	requirement := "Добавить implemented.txt"
+	advanceHead := func() {
+		head, e := workspace.Git(ctx, remote, "-c", "user.name=test", "-c", "user.email=test@localhost", "commit-tree", "refs/heads/main^{tree}", "-p", mr.SHA, "-m", "follow-up")
+		if e != nil {
+			t.Error(e)
+		}
+		if _, e = workspace.Git(ctx, remote, "update-ref", "refs/heads/"+mr.Source, head, mr.SHA); e != nil {
+			t.Error(e)
+		}
+		mr.SHA = head
+		changed = true
+	}
 	var origin string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/git/") {
@@ -149,6 +168,9 @@ func testRepublish(t *testing.T, tc string) {
 					pipelineID = 26
 				}
 				mr.MergeStatus = "mergeable"
+				if pending {
+					mr.MergeStatus = "checking"
+				}
 			}
 			_ = json.NewEncoder(w).Encode(mr)
 		case path == "/projects/42/merge_requests/11":
@@ -183,10 +205,20 @@ func testRepublish(t *testing.T, tc string) {
 			_ = json.NewEncoder(w).Encode(publication.Pipeline{ID: pipelineID, SHA: mr.SHA, Ref: mr.Source, Status: currentCI, Source: "push"})
 		case path == pipelinePath+"/jobs":
 			jobs := []map[string]any{{"id": 1, "name": "unit", "status": currentCI, "pipeline": map[string]int{"id": pipelineID}}}
-			if !missingJob {
+			if !missingJob && !child {
 				jobs = append(jobs, map[string]any{"id": 2, "name": "lint", "status": "success", "pipeline": map[string]int{"id": pipelineID}})
 			}
 			_ = json.NewEncoder(w).Encode(jobs)
+		case child && path == "/projects/42/pipelines/31/jobs":
+			id, status := 2, "success"
+			if changed {
+				id, status = 55, "failed"
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": id, "name": "lint", "status": status, "pipeline": map[string]int{"id": 31}}})
+		case child && path == "/projects/42/pipelines/31/bridges":
+			fmt.Fprint(w, "[]")
+		case child && path == pipelinePath+"/bridges":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"name": "child", "status": "success", "downstream_pipeline": map[string]int{"id": 31, "project_id": 42}}})
 		case path == pipelinePath+"/bridges":
 			graphReads++
 			if tc == "requirements" && graphReads == 2 || tc == "requirements_after_put" && !mr.Draft {
@@ -198,15 +230,7 @@ func testRepublish(t *testing.T, tc string) {
 			}
 			if (tc == "stale_source" && !mr.Draft || tc == "stale_before" && graphReads == 2) && !changed {
 				// Simulate a concurrent contributor appending a commit during final CI graph read.
-				head, e := workspace.Git(ctx, remote, "-c", "user.name=test", "-c", "user.email=test@localhost", "commit-tree", "refs/heads/main^{tree}", "-p", mr.SHA, "-m", "follow-up")
-				if e != nil {
-					t.Error(e)
-				}
-				if _, e = workspace.Git(ctx, remote, "update-ref", "refs/heads/"+mr.Source, head, mr.SHA); e != nil {
-					t.Error(e)
-				}
-				mr.SHA = head
-				changed = true
+				advanceHead()
 			}
 			fmt.Fprint(w, `[]`)
 		default:
@@ -236,6 +260,10 @@ func testRepublish(t *testing.T, tc string) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
+			// Retry the child during the last Jira read, keeping the parent green.
+			if child && mr != nil && !mr.Draft {
+				changed = true
+			}
 			b, _ := json.Marshal(map[string]any{"id": "11", "key": "PUB-1", "fields": map[string]string{"updated": requirement, "summary": requirement}})
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
 		})
@@ -264,6 +292,63 @@ func testRepublish(t *testing.T, tc string) {
 	a.Params.Reason = "read back lost response"
 	if _, err = svc.Action(ctx, local.ID, a); err != nil {
 		t.Fatal(err)
+	}
+	if pending {
+		// Wait for a persisted poll boundary, not a particular sequence of GETs.
+		var parked contract.Run
+		for {
+			parked, err = s.Get(ctx, local.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parked.Status == "queued" && parked.NextPoll > 0 && parked.Publication.ReadyPending {
+				break
+			}
+			if parked.Status == "attention_required" || parked.Status == "delivered" {
+				t.Fatalf("expected pending delivery, got %s %+v", parked.Status, parked.Stop)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		mu.Lock()
+		if tc == "late_source" {
+			advanceHead()
+		} else if tc == "requirements_late" {
+			requirement = "Добавить implemented.txt и обязательный missing.txt"
+		}
+		mr.MergeStatus = "mergeable"
+		mu.Unlock()
+		if tc == "cancel_pending" {
+			a = contract.Action{OperationID: contract.ID(), ExpectedRevision: parked.Revision, Action: "cancel"}
+			a.Params.Reason = "stop waiting"
+			if _, err = svc.Action(ctx, local.ID, a); err != nil {
+				t.Fatal(err)
+			}
+		} else if err = s.Update(ctx, local.ID, func(cur *contract.Run) error {
+			cur.NextPoll = time.Now().UnixMilli()
+			if tc == "timeout" {
+				cur.CIDeadline = cur.NextPoll - 1
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pending || child {
+		want := "attention_required"
+		if tc == "cancel_pending" {
+			want = "cancelled"
+		}
+		halted := waitRun(t, ctx, s, local.ID, want)
+		mu.Lock()
+		defer mu.Unlock()
+		category := map[string]string{"late_source": "evidence_stale", "requirements_late": "requirements_changed", "timeout": "ci_timeout", "cancel_pending": "cancelled", "requirements_child_retry": "evidence_stale"}[tc]
+		if halted.Stop == nil || halted.Stop.Category != category || halted.Publication.Ready || halted.Publication.ReadyPending || !mr.Draft || readyWrites != 1 || halted.Gates["publication"].SHA != "" {
+			t.Fatalf("unsafe delivery: stop=%+v draft=%t writes=%d publication=%+v", halted.Stop, mr.Draft, readyWrites, halted.Publication)
+		}
+		if child && (!changed || currentCI != "success" || !strings.Contains(halted.Stop.Message, "Required CI jobs changed")) {
+			t.Fatalf("wrong CI failure: %+v", halted.Stop)
+		}
+		return
 	}
 	if strings.HasPrefix(tc, "requirements") {
 		halted := waitRun(t, ctx, s, local.ID, "attention_required")
@@ -307,7 +392,7 @@ func testRepublish(t *testing.T, tc string) {
 	mu.Lock()
 	count := created
 	mu.Unlock()
-	if count != 1 || delivered.Publication == nil || !delivered.Publication.Ready {
+	if count != 1 || delivered.Publication == nil || !delivered.Publication.Ready || delivered.Publication.ReadyPending {
 		t.Fatalf("duplicate or unverified publication count %d", count)
 	}
 	if tc == "missing_job" {
