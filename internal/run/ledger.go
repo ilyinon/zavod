@@ -95,7 +95,7 @@ func disposition(r *contract.Run, f contract.Finding, d contract.Decision, proof
 	if r.Phase == "plan_review" {
 		target = r.PlanVersion
 	}
-	block := r.ReviewMode.Blocks(f, d)
+	block := d.Verdict == "unresolved" || r.ReviewMode.Blocks(f, d)
 	note := f.Reviewer == "mr_feedback"
 	if (note || old && v.Pending()) && d.Verdict != "disproved" {
 		block = true

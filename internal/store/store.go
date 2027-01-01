@@ -13,15 +13,19 @@ import (
 
 	_ "modernc.org/sqlite"
 	"reviewloop/internal/contract"
+	"reviewloop/internal/fault"
 	"reviewloop/internal/process"
 )
 
 type Store struct {
-	DB  *sql.DB
-	Dir string
+	Fault fault.Hook
+	DB    *sql.DB
+	Dir   string
 }
 
-func Open(dir string) (*Store, error) {
+func Open(dir string) (*Store, error) { return OpenWithFaults(dir, nil) }
+
+func OpenWithFaults(dir string, hook fault.Hook) (*Store, error) {
 	var err error
 	dir, err = filepath.Abs(dir)
 	if err != nil {
@@ -35,7 +39,7 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{DB: db, Dir: dir}
+	s := &Store{DB: db, Dir: dir, Fault: hook}
 	_, err = db.Exec(`PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;`)
 	if err != nil {
 		db.Close()
@@ -46,7 +50,7 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("неподдерживаемая версия схемы %d: %v", version, err)
 	}
-	_, err = db.Exec(`
+	err = s.exec(context.Background(), "db.schema", `
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS runs_status ON runs(json_extract(CAST(data AS TEXT), '$.status'));
 CREATE INDEX IF NOT EXISTS runs_issue ON runs(rtrim(json_extract(CAST(data AS TEXT),'$.profile.sources.jira.url'),'/'),json_extract(CAST(data AS TEXT),'$.documents[0].id'));
@@ -125,6 +129,11 @@ func writeRun(ctx context.Context, tx *sql.Tx, r *contract.Run, kind string) err
 	case "attention_required", "interrupted":
 		r.Clock.State = "human"
 	}
+	finalizeCancel := r.Status == "cancelled" && r.CancelOperation != "" && r.Publication != nil && !r.Publication.ReadyPending
+	cancelID := r.CancelOperation
+	if finalizeCancel {
+		r.CancelOperation = ""
+	}
 	r.Revision++
 	r.UpdatedAt = contract.Now()
 	r.Actions()
@@ -139,6 +148,29 @@ func writeRun(ctx context.Context, tx *sql.Tx, r *contract.Run, kind string) err
 	if err := enqueueJira(ctx, tx, *r); err != nil {
 		return err
 	}
+	// A successful compensation changes the run revision. Commit its final
+	// receipt alongside the state so both retries and resume use that revision.
+	if finalizeCancel {
+		var receipt contract.Receipt
+		var raw []byte
+		if err := tx.QueryRowContext(ctx, "SELECT response FROM controls WHERE id=?", cancelID).Scan(&raw); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(raw, &receipt); err != nil {
+			return err
+		}
+		if receipt.RunID != r.ID || receipt.Action == nil || receipt.Action.Action != "cancel" {
+			return fmt.Errorf("invalid cancellation receipt")
+		}
+		receipt.Run, receipt.Revision = r, r.Revision
+		raw, err = json.Marshal(receipt)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE controls SET response=? WHERE id=?", raw, cancelID); err != nil {
+			return err
+		}
+	}
 	return event(ctx, tx, r.ID, r.Revision, kind, r)
 }
 func (s *Store) Get(ctx context.Context, id string) (contract.Run, error) {
@@ -151,18 +183,18 @@ func (s *Store) Get(ctx context.Context, id string) (contract.Run, error) {
 	if err != nil {
 		return r, err
 	}
-	return r, tx.Commit()
+	return r, s.Fault.Do("db.get", tx.Commit)
 }
 func (s *Store) Update(ctx context.Context, id string, fn func(*contract.Run) error) error {
-	return s.update(ctx, id, fn, nil)
+	return s.update(ctx, id, "db.update", fn, nil)
 }
 
 // UpdateReview stores the verdicts atomically with the phase transition.
 func (s *Store) UpdateReview(ctx context.Context, id string, fn func(*contract.Run) error) error {
-	return s.update(ctx, id, fn, recordOutcomes)
+	return s.update(ctx, id, "db.review", fn, recordOutcomes)
 }
 
-func (s *Store) update(ctx context.Context, id string, fn func(*contract.Run) error, after func(context.Context, *sql.Tx, contract.Run) error) error {
+func (s *Store) update(ctx context.Context, id, point string, fn func(*contract.Run) error, after func(context.Context, *sql.Tx, contract.Run) error) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -183,7 +215,7 @@ func (s *Store) update(ctx context.Context, id string, fn func(*contract.Run) er
 	if err = writeRun(ctx, tx, &r, "run.changed"); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.Fault.Do(point, tx.Commit)
 }
 func previous(ctx context.Context, tx *sql.Tx, id, digest string) (*contract.Receipt, error) {
 	if !contract.ValidID(id) {
@@ -211,7 +243,11 @@ func (s *Store) Receipt(ctx context.Context, id, digest string) (*contract.Recei
 		return nil, err
 	}
 	defer tx.Rollback()
-	return previous(ctx, tx, id, digest)
+	receipt, err := previous(ctx, tx, id, digest)
+	if err != nil {
+		return nil, err
+	}
+	return receipt, s.Fault.Do("db.receipt", tx.Commit)
 }
 func saveReceipt(ctx context.Context, tx *sql.Tx, id, digest string, result contract.Receipt) error {
 	data, err := json.Marshal(result)
@@ -260,7 +296,7 @@ func (s *Store) CreateWithClaim(ctx context.Context, r contract.Run, operationID
 	if err = saveReceipt(ctx, tx, operationID, digest, result); err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.Fault.Do("db.create", tx.Commit)
 }
 func (s *Store) Apply(ctx context.Context, id string, action contract.Action, fn func(*contract.Run, *sql.Tx) error) (contract.Receipt, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -307,7 +343,7 @@ func (s *Store) Apply(ctx context.Context, id string, action contract.Action, fn
 	if err = saveReceipt(ctx, tx, action.OperationID, digest, result); err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.Fault.Do("db.apply", tx.Commit)
 }
 func register(ctx context.Context, tx *sql.Tx, a contract.Artifact) error {
 	data, err := json.Marshal(a)
@@ -324,7 +360,7 @@ func (s *Store) File(runID, jobID, kind string, data []byte, secrets []string) (
 	data = []byte(process.Redact(string(data), secrets))
 	a := contract.Artifact{ID: contract.ID(), RunID: runID, JobID: jobID, Kind: kind, Hash: contract.Hash(data), Size: int64(len(data))}
 	a.Path = filepath.Join("artifacts", a.ID+".txt")
-	return a, process.Atomic(filepath.Join(s.RunDir(runID), a.Path), data, 0600)
+	return a, s.Fault.Do("file.artifact", func() error { return process.Atomic(filepath.Join(s.RunDir(runID), a.Path), data, 0600) })
 }
 func (s *Store) Register(ctx context.Context, a contract.Artifact) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -335,7 +371,7 @@ func (s *Store) Register(ctx context.Context, a contract.Artifact) error {
 	if err = register(ctx, tx, a); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.Fault.Do("db.register", tx.Commit)
 }
 func (s *Store) Artifact(ctx context.Context, id string) (contract.Artifact, []byte, error) {
 	var a contract.Artifact
@@ -436,7 +472,7 @@ func (s *Store) snapshot(ctx context.Context, includeStoppedReviews bool) (contr
 			}
 		}
 	}
-	return result, tx.Commit()
+	return result, s.Fault.Do("db.snapshot", tx.Commit)
 }
 
 // Recover the review mode and round from when older feedback was recorded.
@@ -633,7 +669,7 @@ func (s *Store) Reserve(ctx context.Context, id, kind, role, target string, roun
 	if err = event(ctx, tx, id, r.Revision, "job.queued", j); err != nil {
 		return j, err
 	}
-	return j, tx.Commit()
+	return j, s.Fault.Do("db.reserve", tx.Commit)
 }
 func (s *Store) StartJob(ctx context.Context, j contract.Job) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -670,7 +706,7 @@ func (s *Store) StartJob(ctx context.Context, j contract.Job) error {
 	if err = event(ctx, tx, j.RunID, r.Revision, "job.started", j); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.Fault.Do("db.startJob", tx.Commit)
 }
 func (s *Store) Finish(ctx context.Context, j contract.Job, a contract.Artifact, reusable bool, jobErr error) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -712,7 +748,7 @@ func (s *Store) Finish(ctx context.Context, j contract.Job, a contract.Artifact,
 	if err = event(ctx, tx, j.RunID, 0, "job.finished", j); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.Fault.Do("db.finishJob", tx.Commit)
 }
 func (s *Store) ExtendJob(ctx context.Context, tx *sql.Tx, runID, id string, amount int) error {
 	var data []byte
@@ -727,4 +763,23 @@ func (s *Store) ExtendJob(ctx context.Context, tx *sql.Tx, runID, id string, amo
 	data, _ = json.Marshal(j)
 	_, err := tx.ExecContext(ctx, "UPDATE jobs SET data=? WHERE id=?", data, id)
 	return err
+}
+
+// Do not discard artifacts on an ambiguous commit result. A retry can read
+// the original operation receipt and must still find all frozen inputs.
+func (s *Store) DiscardUncommitted(id string) {
+	if id == "" {
+		return
+	}
+	var exists bool
+	if err := s.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?)", id).Scan(&exists); err == nil && !exists {
+		_ = os.RemoveAll(s.RunDir(id))
+	}
+}
+
+func (s *Store) exec(ctx context.Context, point, query string, args ...any) error {
+	return s.Fault.Do(point, func() error {
+		_, err := s.DB.ExecContext(ctx, query, args...)
+		return err
+	})
 }

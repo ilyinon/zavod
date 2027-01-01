@@ -135,7 +135,7 @@ func (s *Service) scan(ctx context.Context, p IntakeProject) error {
 		r, artifacts, err := s.Prepare(ctx, in)
 		if err != nil {
 			if r.ID != "" {
-				_ = os.RemoveAll(s.Store.RunDir(r.ID))
+				s.Store.DiscardUncommitted(r.ID)
 			}
 			var invalid *contract.Error
 			if ctx.Err() == nil && r.ID != "" && errors.As(err, &invalid) && invalid.Code == "invalid_input" {
@@ -150,7 +150,7 @@ func (s *Service) scan(ctx context.Context, p IntakeProject) error {
 			receipt, err = s.Store.CreateWithClaim(ctx, r, in.OperationID, contract.Digest(in), artifacts, &claim)
 		}
 		if err != nil || receipt.RunID != r.ID {
-			_ = os.RemoveAll(s.Store.RunDir(r.ID))
+			s.Store.DiscardUncommitted(r.ID)
 		}
 		if err == nil || errors.Is(err, store.ErrClaimed) {
 			return s.Store.ClearIntakeFailure(ctx, route, hit.ID)

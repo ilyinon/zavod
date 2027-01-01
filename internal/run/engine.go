@@ -36,8 +36,10 @@ type Engine struct {
 
 func New(s *store.Store) *Engine {
 	client := publication.New(s)
-	client.BeforeReady = checkSources
-	return &Engine{Store: s, Provider: provider.New(), Publication: client, Session: contract.ID()}
+	e := &Engine{Store: s, Provider: provider.New(), Publication: client, Session: contract.ID()}
+	client.BeforeReady = e.readiness
+	e.Provider.Fault = s.Fault
+	return e
 }
 
 func (e *Engine) Execute(ctx context.Context, id string) {
@@ -134,8 +136,12 @@ func (e *Engine) Execute(ctx context.Context, id string) {
 }
 func (e *Engine) verifyInputs(ctx context.Context, r contract.Run) error {
 	for _, id := range r.InputArtifacts {
-		if _, _, err := e.Store.Artifact(ctx, id); err != nil {
+		a, _, err := e.Store.Artifact(ctx, id)
+		if err != nil {
 			return err
+		}
+		if a.RunID != r.ID {
+			return contract.Fail("evidence_stale", "Input artifact belongs to another run")
 		}
 	}
 	return nil
@@ -197,33 +203,78 @@ func (e *Engine) gate(ctx context.Context, r contract.Run, kind, target string, 
 		return nil
 	})
 }
+
+func reviewObligations(r contract.Run) error {
+	for _, item := range r.Ledger {
+		if item.Pending() {
+			return contract.Fail("evidence_stale", "unresolved finding: "+item.Finding.ID)
+		}
+	}
+	return checkNoteEvidence(r)
+}
+
+// readiness protects all three success boundaries. Verify persisted state
+// rather than relying on the snapshot taken before work or a remote read.
+func (e *Engine) readiness(ctx context.Context, expected contract.Run) error {
+	r, err := e.Store.Get(ctx, expected.ID)
+	if err != nil {
+		return err
+	}
+	if r.Status != "running" || r.InputVersion != expected.InputVersion || r.CandidateSHA != expected.CandidateSHA || r.Phase != expected.Phase {
+		return contract.Fail("evidence_stale", "Run changed during verification")
+	}
+	// Read-only refresh observes a past delivery. Its pending notes have
+	// already been closed, so the original review target cannot be recreated.
+	if r.RefreshOnly {
+		if !expected.RefreshOnly || r.Gates["publication"].SHA != r.CandidateSHA || r.Gates["code"].SHA != r.CandidateSHA || !e.ChecksCurrent(r) || len(pendingNotes(r)) != 0 {
+			return contract.Fail("evidence_stale", "Missing prior delivery evidence")
+		}
+		if err := reviewObligations(r); err != nil {
+			return err
+		}
+		return checkSources(ctx, r)
+	}
+	if err := e.localGates(ctx, r); err != nil {
+		return err
+	}
+	return checkSources(ctx, r)
+}
+
 func (e *Engine) localGates(ctx context.Context, r contract.Run) error {
+	if !r.Prepared || r.CandidateSHA == "" || r.PlanVersion == "" || r.InputVersion == "" || len(r.InputArtifacts) == 0 {
+		return contract.Fail("evidence_stale", "Missing completed preparation, plan or candidate")
+	}
+	if err := e.verifyInputs(ctx, r); err != nil {
+		return err
+	}
 	if gate, ok := r.Gates["checks"]; ok && gate.Target != contract.Digest([]string{r.CandidateSHA, e.environment(r)}) {
 		return contract.Fail("evidence_stale", "окружение проверки требует нового check cycle")
 	}
 	for _, kind := range []string{"plan", "checks", "code"} {
 		gate, ok := r.Gates[kind]
-		if !ok {
+		if !ok || len(gate.Artifacts) == 0 || gate.Target == "" {
 			return contract.Fail("evidence_stale", "отсутствует gate "+kind)
 		}
 		if kind != "plan" && gate.SHA != r.CandidateSHA {
 			return contract.Fail("evidence_stale", "SHA gate не совпадает")
 		}
 		for _, id := range gate.Artifacts {
-			if _, _, err := e.Store.Artifact(ctx, id); err != nil {
+			a, _, err := e.Store.Artifact(ctx, id)
+			if err != nil {
 				return err
 			}
+			if a.RunID != r.ID {
+				return contract.Fail("evidence_stale", "Gate artifact belongs to another run")
+			}
 		}
+	}
+	if r.Gates["code"].Target != reviewTarget(r, false) {
+		return contract.Fail("evidence_stale", "Code review does not cover this candidate and input")
 	}
 	if r.Bugfix && (r.RegressionProof == "" || !slices.Contains(r.Gates["checks"].Artifacts, r.RegressionProof)) {
 		return contract.Fail("regression_required", "missing red/green regression evidence")
 	}
-	for _, item := range r.Ledger {
-		if item.Pending() {
-			return contract.Fail("evidence_stale", "unresolved finding: "+item.Finding.ID)
-		}
-	}
-	if err := checkNoteEvidence(r); err != nil {
+	if err := reviewObligations(r); err != nil {
 		return err
 	}
 	if err := e.acceptance(ctx, r); err != nil {
@@ -299,7 +350,11 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 		if err := e.commands(ctx, r, filepath.Join(e.Store.RunDir(r.ID), "work"), r.Profile.Checks.Setup, nil); err != nil {
 			return err
 		}
-		return e.phase(ctx, r, "plan")
+		return e.update(ctx, r, func(cur *contract.Run) error {
+			cur.Prepared = true
+			cur.Phase = "plan"
+			return nil
+		})
 	case "plan":
 		if b := r.Budgets["plan_rounds"]; b.Consumed >= b.Limit {
 			_, err := e.consume(ctx, r, "plan_rounds")
@@ -357,7 +412,12 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 		if !r.CheckRetainedChanges && len(result["blockers"].([]any)) > 0 {
 			return contract.Fail("clarification_required", fmt.Sprint(result["blockers"]))
 		}
-		sha, err := workspace.Commit(ctx, e.Store.RunDir(r.ID), r, result["commit_message"].(string))
+		var sha string
+		err = e.Store.Fault.Do("git.commit", func() error {
+			var commitErr error
+			sha, commitErr = workspace.Commit(ctx, e.Store.RunDir(r.ID), r, result["commit_message"].(string))
+			return commitErr
+		})
 		if err != nil {
 			return err
 		}
@@ -426,7 +486,19 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 			return e.complete(ctx, r, func(current *contract.Run) error { current.Status = "verified_local"; return nil })
 		}
 		if err := e.Publication.Publish(ctx, r); err != nil {
-			return err
+			var late *publication.FeedbackChanged
+			if !errors.As(err, &late) {
+				return err
+			}
+			return e.update(ctx, r, func(cur *contract.Run) error {
+				if late.RetryAt > 0 {
+					cur.NextPoll = late.RetryAt
+					cur.Status = "queued"
+					return nil
+				}
+				publication.ApplyFeedback(cur, late.Notes)
+				return nil
+			})
 		}
 		return e.phase(ctx, r, "await_ci")
 	case "await_ci", "verify_delivery":
@@ -441,6 +513,7 @@ func (e *Engine) finishDelivery(ctx context.Context, r contract.Run, status stri
 		return err
 	}
 	r.Publication = current.Publication
+	r.Revision = current.Revision
 	if r.Publication.DeliveredAt == "" {
 		r.Publication.DeliveredAt = contract.Now()
 	}
@@ -976,9 +1049,6 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 	for i, decision := range decisions {
 		decision.TestArtifact = probes.evidence[decision.FindingID]
 		decisions[i] = decision
-		if decision.Verdict == "unresolved" {
-			return contract.Fail("clarification_required", "Арбитр запросил доказательство: "+decision.Evidence)
-		}
 		byFinding[decision.FindingID] = decision
 	}
 	for _, id := range artifacts {
@@ -998,11 +1068,15 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 		for _, f := range fresh {
 			current.Decisions = append(current.Decisions, byFinding[f.ID])
 		}
+		var questions []string
 		var blockers []contract.Finding
 		var blockerDecisions []contract.Decision
 		planDefect := false
 		for _, finding := range findings {
 			decision := byFinding[finding.ID]
+			if decision.Verdict == "unresolved" {
+				questions = append(questions, decision.Evidence)
+			}
 			if !disposition(current, finding, decision, judgeID) {
 				continue
 			}
@@ -1014,6 +1088,13 @@ func (e *Engine) reviews(ctx context.Context, r contract.Run, plan bool) error {
 			blockers = append(blockers, finding)
 			blockerDecisions = append(blockerDecisions, decision)
 			planDefect = planDefect || decision.Origin == "specification"
+		}
+		// Commit the complete ledger and the stop in one transaction. An
+		// answer or a restart must not forget other confirmed decisions.
+		if len(questions) > 0 {
+			current.Status = "attention_required"
+			current.Stop = &contract.Stop{Category: "clarification_required", Message: "Арбитр запросил доказательство: " + strings.Join(questions, "\n")}
+			return nil
 		}
 		if len(blockers) == 0 {
 			kind, next := "code", "publish"
@@ -1125,7 +1206,12 @@ func (e *Engine) commands(ctx context.Context, r contract.Run, work string, comm
 				return err
 			}
 		}
-		result, runErr := process.Execute(ctx, filepath.Join(e.Store.RunDir(r.ID), "execution"), process.Request{ID: id, Argv: argv, Dir: work, Env: env, Redactions: secrets, Timeout: time.Duration(r.Profile.Timeouts.Check) * time.Second})
+		var result process.Result
+		runErr := e.Store.Fault.Do("check."+command.ID, func() error {
+			var err error
+			result, err = process.Execute(ctx, filepath.Join(e.Store.RunDir(r.ID), "execution"), process.Request{ID: id, Argv: argv, Dir: work, Env: env, Redactions: secrets, Timeout: time.Duration(r.Profile.Timeouts.Check) * time.Second})
+			return err
+		})
 		if isolated && runErr != nil {
 			_, _ = process.Run(context.Background(), process.Request{Dir: work, Env: process.Env(nil), Argv: []string{"docker", "rm", "--force", "zavod-" + id}, Timeout: 10 * time.Second})
 		}

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"reviewloop/internal/contract"
+	"reviewloop/internal/fault"
 	"reviewloop/internal/process"
 )
 
@@ -30,6 +31,7 @@ type Request struct {
 	OnStart      func() error
 }
 type Client struct {
+	Fault fault.Hook
 	HTTP  *http.Client
 	mu    sync.Mutex
 	slots map[string]*slot
@@ -83,7 +85,13 @@ func (c *Client) Call(ctx context.Context, request Request) ([]byte, []byte, err
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(request.Profile.Timeouts.Model)*time.Second)
 	defer cancel()
 	if connection.Provider == "codex" {
-		return codex(ctx, request, connection, m)
+		var data, trace []byte
+		err := c.Fault.Do("provider.codex", func() error {
+			var err error
+			data, trace, err = codex(ctx, request, connection, m)
+			return err
+		})
+		return data, trace, err
 	}
 	return c.httpCall(ctx, request, connection, m)
 }
@@ -156,6 +164,7 @@ func codex(ctx context.Context, r Request, c contract.Connection, model contract
 }
 func (c *Client) httpCall(ctx context.Context, r Request, connection contract.Connection, model contract.Model) ([]byte, []byte, error) {
 	tools := NewTools(r)
+	tools.fault = c.Fault
 	items := []any{map[string]any{"role": "user", "content": r.Prompt}}
 	var transcript bytes.Buffer
 	for turn := 0; turn < r.Profile.Limits.Turns; turn++ {
@@ -207,7 +216,7 @@ func (c *Client) httpCall(ctx context.Context, r Request, connection contract.Co
 		if r.Usage != nil {
 			r.Usage.Missing++
 		}
-		response, err := c.HTTP.Do(req)
+		response, err := c.Fault.HTTP("provider.http", c.HTTP, req)
 		if err != nil {
 			return nil, transcript.Bytes(), fmt.Errorf("network: %w", err)
 		}

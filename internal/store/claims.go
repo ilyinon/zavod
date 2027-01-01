@@ -78,12 +78,12 @@ func (s *Store) IntakeDeferred(ctx context.Context, route, id string) (bool, err
 }
 
 func (s *Store) DeferIntake(ctx context.Context, route, id, reason string, seconds int) error {
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO intake_failures(route,issue_id,reason,retry_at) VALUES(?,?,?,unixepoch()+?)
+	err := s.exec(ctx, "db.deferIntake", `INSERT INTO intake_failures(route,issue_id,reason,retry_at) VALUES(?,?,?,unixepoch()+?)
     ON CONFLICT(route,issue_id) DO UPDATE SET reason=excluded.reason,retry_at=excluded.retry_at`, route, id, reason, seconds)
 	return err
 }
 
 func (s *Store) ClearIntakeFailure(ctx context.Context, route, id string) error {
-	_, err := s.DB.ExecContext(ctx, "DELETE FROM intake_failures WHERE route=? AND issue_id=?", route, id)
+	err := s.exec(ctx, "db.clearIntake", "DELETE FROM intake_failures WHERE route=? AND issue_id=?", route, id)
 	return err
 }

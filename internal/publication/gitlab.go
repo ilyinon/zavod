@@ -49,7 +49,14 @@ func (c *Client) request(ctx context.Context, g *contract.GitLab, method, path s
 	}
 	req.Header.Set("PRIVATE-TOKEN", secret)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.HTTP.Do(req)
+	point := "gitlab.create"
+	if method == "PUT" {
+		point = "gitlab.ready"
+		if fields, ok := body.(map[string]any); ok && strings.HasPrefix(fmt.Sprint(fields["title"]), "Draft:") {
+			point = "gitlab.draft"
+		}
+	}
+	resp, err := c.Store.Fault.HTTP(point, c.HTTP, req)
 	if err != nil {
 		if method == "GET" && ctx.Err() == nil {
 			return contract.Fail("ci_transient", err.Error())
@@ -213,6 +220,10 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 	if p.CandidateSHA != r.CandidateSHA {
 		p.OperationID = contract.ID()
 		p.ExpectedRemoteSHA = remote
+		// A retry can still find the old MR head after persisting intent.
+		if remote == p.CandidateSHA {
+			p.PriorDelivery = r.DeliveryTime()
+		}
 		p.DeliveredAt = ""
 		p.ReadyPending = false
 		p.CandidateSHA = r.CandidateSHA
@@ -230,13 +241,28 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 			if err = c.ensureDraft(ctx, prior, p); err != nil {
 				return err
 			}
+			if len(g.ReviewerIDs) > 0 {
+				old := *p
+				old.CandidateSHA = remote
+				old.DeliveredAt = p.PriorDelivery
+				prior.Publication = &old
+				notes, err := c.feedback(ctx, prior, true)
+				if err != nil {
+					return err
+				}
+				if len(notes) > 0 {
+					return &FeedbackChanged{Notes: notes}
+				}
+			}
 		}
 		env, err := gitEnvironment(c.Store.RunDir(r.ID), g)
 		if err != nil {
 			return err
 		}
-		result, pushErr := process.Execute(ctx, filepath.Join(c.Store.RunDir(r.ID), "execution"), process.Request{ID: contract.ID(), Argv: []string{"git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "push", "--force-with-lease=refs/heads/" + r.Branch + ":" + p.ExpectedRemoteSHA, project.RepoURL, r.CandidateSHA + ":refs/heads/" + r.Branch}, Dir: filepath.Join(c.Store.RunDir(r.ID), "work"), Env: env, Timeout: 2 * time.Minute})
-		_ = result
+		pushErr := c.Store.Fault.Do("git.push", func() error {
+			_, err := process.Execute(ctx, filepath.Join(c.Store.RunDir(r.ID), "execution"), process.Request{ID: contract.ID(), Argv: []string{"git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "push", "--force-with-lease=refs/heads/" + r.Branch + ":" + p.ExpectedRemoteSHA, project.RepoURL, r.CandidateSHA + ":refs/heads/" + r.Branch}, Dir: filepath.Join(c.Store.RunDir(r.ID), "work"), Env: env, Timeout: 2 * time.Minute})
+			return err
+		})
 		remote, err = c.branch(ctx, g, r.Branch)
 		if err != nil || remote != r.CandidateSHA {
 			return fmt.Errorf("push outcome_unknown: %v; readback: %v", pushErr, err)
@@ -258,6 +284,7 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 	if err != nil {
 		return err
 	}
+	p.PriorDelivery = ""
 	p.MRURL = mr.URL
 	p.Status = "published"
 	return c.save(ctx, r.ID, p)

@@ -70,6 +70,10 @@ func (e *Engine) refreshRemote(ctx context.Context, r contract.Run) error {
 		p.StaleReason = "GitLab пока не подтверждает готовность MR."
 	case !e.ChecksCurrent(r):
 		p.StaleReason = "Окружение изменилось. Для подтверждения готовности повторите проверки и ревью."
+	default:
+		if err := e.readiness(ctx, r); err != nil {
+			p.StaleReason = err.Error()
+		}
 	}
 	p.Ready = ready && p.StaleReason == ""
 	return e.update(ctx, r, func(cur *contract.Run) error {

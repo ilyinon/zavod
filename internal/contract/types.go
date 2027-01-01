@@ -169,6 +169,7 @@ func (r Run) DeliveryTime() string {
 
 type Publication struct {
 	ReadyPending      bool                   `json:"ready_pending,omitempty"`
+	PriorDelivery     string                 `json:"prior_delivery,omitempty"`
 	DeliveredAt       string                 `json:"delivered_at,omitempty"`
 	Evidence          map[string]JobEvidence `json:"job_evidence,omitempty"`
 	Outcome           string                 `json:"ci_outcome,omitempty"`
@@ -271,6 +272,8 @@ type Sync struct {
 	Candidate string `json:"candidate"`
 }
 type Run struct {
+	Prepared              bool                  `json:"prepared,omitempty"`
+	CancelOperation       string                `json:"cancel_operation,omitempty"`
 	JiraRoute             string                `json:"jira_route,omitempty"`
 	Scheduled             bool                  `json:"scheduled,omitempty"`
 	Sync                  *Sync                 `json:"target_sync,omitempty"`
@@ -343,6 +346,10 @@ type Run struct {
 
 func (r *Run) Actions() {
 	r.AllowedActions = []string{}
+	if r.Status == "cancelled" && r.Publication != nil && r.Publication.ReadyPending {
+		// Recovery owns the MR until the cancellation is confirmed.
+		return
+	}
 	switch r.Status {
 	case "queued", "running":
 		r.AllowedActions = []string{"cancel"}
