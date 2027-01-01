@@ -627,6 +627,7 @@ function NewRun({ onCreated }: { onCreated: (id: string) => void }) {
           base: fields.get("base"),
           task_text: fields.get("task"),
           task_source_label: "dashboard",
+          bugfix: fields.get("bugfix") === "on",
           profile,
           review_mode: fields.get("review_mode"),
           publish: fields.get("publish") === "on",
@@ -685,6 +686,9 @@ function NewRun({ onCreated }: { onCreated: (id: string) => void }) {
         </p>
       )}
       <ReviewModeField />
+      <label className="checkbox">
+        <input name="bugfix" type="checkbox" /> Исправление ошибки · начать с регрессионного теста
+      </label>
       <label className="checkbox">
         <input name="publish" type="checkbox" /> Разрешить публикацию MR через
         GitLab
@@ -1128,7 +1132,7 @@ function Logs({ run, jobId }: { run: Run; jobId?: string }) {
   const [selected, setSelected] = useState("");
   const choices = [
     ...(files.data?.filter(
-      (a) => a.kind === "provider_log" || a.kind.startsWith("check:"),
+      (a) => ["provider_log", "skill_selection", "mr_description"].includes(a.kind) || a.kind.startsWith("check:"),
     ) ?? []),
     ...(jobs.data
       ?.filter((job) => job.status === "running")
@@ -1138,6 +1142,12 @@ function Logs({ run, jobId }: { run: Run; jobId?: string }) {
         kind: `${label(job.role)} · в работе`,
       })) ?? []),
   ];
+  function logLabel(a: (typeof choices)[number]) {
+    if (a.kind === "mr_description") return "Черновик описания MR";
+    const role = jobs.data?.find((job) => job.id === a.job_id)?.role;
+    if (a.kind === "skill_selection") return "Скиллы · " + label(role ?? "агент");
+    return a.kind === "provider_log" ? label(role ?? a.kind) : a.kind;
+  }
   const current = choices.find((a) => a.id === selected) ??
     (jobId ? choices.filter((a) => a.job_id === jobId).at(-1) : choices.at(-1));
   const live = current?.id.startsWith("live:");
@@ -1178,7 +1188,7 @@ function Logs({ run, jobId }: { run: Run; jobId?: string }) {
             {!current && <option value="" disabled>{files.isPending || jobs.isPending ? "Загрузка…" : "Лог пока недоступен"}</option>}
             {choices.map((a) => (
               <option key={a.id} value={a.id}>
-                {a.kind === "provider_log" ? label(jobs.data?.find((job) => job.id === a.job_id)?.role ?? a.kind) : a.kind} · {a.id.replace(/^live:/, "").slice(0, 8)}
+                {logLabel(a)} · {a.id.replace(/^live:/, "").slice(0, 8)}
               </option>
             ))}
           </select>

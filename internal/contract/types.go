@@ -199,7 +199,19 @@ type Probe struct {
 	FindingID string `json:"finding_id"`
 	Artifact  string `json:"artifact_id"`
 }
+type DiffStats struct {
+	SHA       string `json:"candidate_sha"`
+	Files     int    `json:"files"`
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+	Binary    int    `json:"binary_files"`
+}
+
 type Run struct {
+	DiffStats             *DiffStats        `json:"diff_stats,omitempty"`
+	Bugfix                bool              `json:"bugfix,omitempty"`
+	FeedbackSource        string            `json:"feedback_source,omitempty"`
+	AuthorArtifact        string            `json:"author_artifact,omitempty"`
 	RecheckPlan           bool              `json:"recheck_plan,omitempty"`
 	Documents             []Document        `json:"documents,omitempty"`
 	Notes                 []Note            `json:"review_notes,omitempty"`
@@ -295,6 +307,7 @@ func (r *Run) Actions() {
 }
 
 type CreateRun struct {
+	Bugfix      bool       `json:"bugfix,omitempty"`
 	Documents   []Document `json:"documents,omitempty"`
 	OperationID string     `json:"operation_id"`
 	Key         string     `json:"key"`
@@ -374,6 +387,7 @@ type BatchRequest struct {
 		Repo      string   `json:"repo"`
 		Base      string   `json:"base"`
 		Task      string   `json:"task"`
+		Bugfix    bool     `json:"bugfix,omitempty"`
 		Profile   string   `json:"profile"`
 		Publish   bool     `json:"publish"`
 		Resources []string `json:"resources"`

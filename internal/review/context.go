@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 
 	"reviewloop/internal/contract"
@@ -112,20 +111,9 @@ func Build(root string, changed []string, plan bool) (Context, error) {
 				c.Partial = true
 				continue
 			}
-			if !c.Signals.Concurrent {
-				ast.Inspect(f, func(node ast.Node) bool {
-					switch node.(type) {
-					case *ast.GoStmt, *ast.ChanType, *ast.SendStmt, *ast.SelectStmt:
-						c.Signals.Concurrent = true
-					}
-					return !c.Signals.Concurrent
-				})
-			}
+			c.Signals.inspectGo(f, file)
 			for _, imp := range f.Imports {
 				c.Imports = append(c.Imports, imp.Path.Value)
-				if name, err := strconv.Unquote(imp.Path.Value); err == nil {
-					c.Signals.Imports = append(c.Signals.Imports, name)
-				}
 			}
 			for _, d := range f.Decls {
 				record := func(id *ast.Ident) {

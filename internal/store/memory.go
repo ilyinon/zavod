@@ -54,8 +54,16 @@ func saveFact(ctx context.Context, tx *sql.Tx, r contract.Run, f Fact) error {
 	return err
 }
 
-func (s *Store) Complete(ctx context.Context, id string, fn func(*contract.Run) error, facts []Fact) error {
+func (s *Store) Complete(ctx context.Context, id string, fn func(*contract.Run) error, facts []Fact, artifacts ...contract.Artifact) error {
 	return s.update(ctx, id, fn, func(ctx context.Context, tx *sql.Tx, r contract.Run) error {
+		for _, a := range artifacts {
+			if a.RunID != id {
+				return contract.Fail("invalid_input", "Артефакт другого запуска")
+			}
+			if err := register(ctx, tx, a); err != nil {
+				return err
+			}
+		}
 		for _, f := range facts {
 			if f.Kind == "failure" && r.Status == "delivered" {
 				f.Evidence = append(f.Evidence, r.Gates["publication"].Artifacts...)

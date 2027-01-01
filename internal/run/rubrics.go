@@ -49,21 +49,31 @@ type jobPolicy struct {
 	validate func([]byte) error
 }
 
+func (e *Engine) changedPaths(ctx context.Context, r contract.Run) ([]string, error) {
+	if r.BaseSHA == r.CandidateSHA {
+		return nil, nil
+	}
+	changed, err := workspace.Git(ctx, filepath.Join(e.Store.RunDir(r.ID), "work"), "diff", "--name-only", "--no-renames", "-z", r.BaseSHA, r.CandidateSHA, "--")
+	if err != nil || changed == "" {
+		return nil, err
+	}
+	return strings.Split(strings.TrimSuffix(changed, "\x00"), "\x00"), nil
+}
+
 func (e *Engine) reviewContext(ctx context.Context, r contract.Run, plan bool) (string, review.Context, error) {
 	dir := e.Store.RunDir(r.ID)
-	changed, err := workspace.Git(ctx, filepath.Join(dir, "work"), "diff", "--name-only", "--no-renames", "-z", r.BaseSHA, r.CandidateSHA, "--")
+	paths, err := e.changedPaths(ctx, r)
 	if err != nil {
 		return "", review.Context{}, err
-	}
-	var paths []string
-	if changed != "" {
-		paths = strings.Split(strings.TrimSuffix(changed, "\x00"), "\x00")
 	}
 	root, err := workspace.Snapshot(ctx, dir, r, "validation-"+contract.ID())
 	if err != nil {
 		return "", review.Context{}, err
 	}
 	c, err := review.Build(root, paths, plan)
+	if err == nil && plan {
+		c.Signals, err = review.Preflight(filepath.Join(root, "head"), fileHints(r), paths)
+	}
 	if err != nil {
 		os.RemoveAll(root)
 		return "", c, err

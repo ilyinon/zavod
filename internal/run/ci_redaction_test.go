@@ -69,7 +69,7 @@ func TestCIFailureRedactedBeforePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.Phase != "checks" || !strings.Contains(current.CheckFailure, "[REDACTED]") {
+	if current.Phase != "checks" || current.FeedbackSource != "ci_failure" || !strings.Contains(current.CheckFailure, "[REDACTED]") {
 		t.Fatalf("missing CI feedback %+v", current)
 	}
 	var failure *contract.Error

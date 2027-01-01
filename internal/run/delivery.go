@@ -98,6 +98,7 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 				cur.LastCIFailure = signature
 				cur.CIDeadline = 0
 				cur.CheckFailure = "CI " + failure.Message
+				cur.FeedbackSource = "ci_failure"
 				cur.Feedback = cur.CheckFailure
 				cur.Phase = "checks"
 				return nil

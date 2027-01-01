@@ -21,8 +21,11 @@ type AgentMetrics struct {
 	Unique       int      `json:"unique_confirmed"`
 }
 type RunMetrics struct {
-	Total AgentMetrics             `json:"total"`
-	Roles map[string]*AgentMetrics `json:"roles"`
+	Diff       *contract.DiffStats      `json:"diff,omitempty"`
+	PlanRounds int                      `json:"plan_rounds"`
+	CodeRounds int                      `json:"code_rounds"`
+	Total      AgentMetrics             `json:"total"`
+	Roles      map[string]*AgentMetrics `json:"roles"`
 }
 
 func recordOutcomes(ctx context.Context, tx *sql.Tx, r contract.Run) error {
@@ -83,6 +86,11 @@ func (s *Store) Metrics(ctx context.Context, id string) (RunMetrics, error) {
 	r, err := readRun(ctx, tx, id)
 	if err != nil {
 		return out, err
+	}
+	out.PlanRounds = r.Budgets["plan_rounds"].Consumed
+	out.CodeRounds = r.Budgets["code_rounds"].Consumed
+	if r.DiffStats != nil && r.DiffStats.SHA == r.CandidateSHA {
+		out.Diff = r.DiffStats
 	}
 	// Read attempts, not the final job snapshot. A reused result has no new attempt.
 	rows, err := tx.QueryContext(ctx, `SELECT a.data FROM jobs j JOIN attempts a ON a.job_id=j.id

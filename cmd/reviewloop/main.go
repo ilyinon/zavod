@@ -146,6 +146,7 @@ func root() *cobra.Command {
 	repo := start.Flags().String("repo", "", "Путь к репозиторию")
 	base := start.Flags().String("base", "HEAD", "Git base ref")
 	key := start.Flags().String("key", "", "Ключ задачи")
+	bugfix := start.Flags().Bool("bugfix", false, "Require regression-first guidance for this task")
 	jira := start.Flags().Bool("jira", false, "Import --key and configured Confluence pages")
 	task := start.Flags().String("task", "", "Markdown задачи")
 	profile := start.Flags().String("profile", defaultProfilePath(), "JSON профиля")
@@ -169,7 +170,7 @@ func root() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			input := contract.CreateRun{Key: *key, Repo: absolute, Base: *base, Task: docs[0].Body, TaskSource: docs[0].URL, Documents: docs, Profile: p, Branch: *branch, Publish: *publish, ReviewMode: contract.ReviewMode(*reviewMode)}
+			input := contract.CreateRun{Key: *key, Repo: absolute, Base: *base, Task: docs[0].Body, TaskSource: docs[0].URL, Documents: docs, Profile: p, Bugfix: *bugfix, Branch: *branch, Publish: *publish, ReviewMode: contract.ReviewMode(*reviewMode)}
 			input.OperationID = source.Operation(input)
 			if c.requestID != "" {
 				input.OperationID = c.requestID
@@ -181,7 +182,7 @@ func root() *cobra.Command {
 			return err
 		}
 		source, _ := filepath.Abs(*task)
-		input := contract.CreateRun{OperationID: c.operationID(), Key: *key, Repo: absolute, Base: *base, Task: string(text), TaskSource: source, Profile: p, Branch: *branch, Publish: *publish, ReviewMode: contract.ReviewMode(*reviewMode)}
+		input := contract.CreateRun{OperationID: c.operationID(), Key: *key, Repo: absolute, Base: *base, Task: string(text), TaskSource: source, Profile: p, Bugfix: *bugfix, Branch: *branch, Publish: *publish, ReviewMode: contract.ReviewMode(*reviewMode)}
 		return c.call(cmd.Context(), "POST", "/runs", input)
 	})
 	runs.AddCommand(start)
