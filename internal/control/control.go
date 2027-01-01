@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -317,9 +318,12 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 			if strings.TrimSpace(a.Params.Reason) == "" {
 				return contract.Fail("invalid_input", "нужна причина отмены")
 			}
+			r.NextPoll = 0
 			r.Status = "cancelled"
 			r.Stop = &contract.Stop{Category: "cancelled", Message: a.Params.Reason}
 		case "resume":
+			// Reacquire the repository after cancellation, including legacy waits.
+			r.NextPoll = 0
 			if r.Stop != nil && r.Stop.Category == "ci_timeout" {
 				r.CIDeadline = 0
 			}
@@ -435,16 +439,21 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 	}
 	current, ok := s.active[id]
 	s.mu.Unlock()
-	if err != nil || !applied || !ok {
+	if err != nil || !applied {
 		return result, err
 	}
-	current.cancel()
-	select {
-	case <-current.done:
-		return result, nil
-	case <-ctx.Done():
-		return result, ctx.Err()
+	if ok {
+		current.cancel()
+		select {
+		case <-current.done:
+		case <-ctx.Done():
+			return result, ctx.Err()
+		}
 	}
+	if result.Run.Publication != nil && result.Run.Publication.ReadyPending {
+		return result, s.Engine.Publication.ReconcileDraft(ctx, id)
+	}
+	return result, nil
 }
 
 func (s *Service) extendBudgets(ctx context.Context, tx *sql.Tx, r *contract.Run, a contract.Action) error {
@@ -550,7 +559,40 @@ func (s *Service) CreateBatch(ctx context.Context, input contract.BatchRequest) 
 	}
 	return result, err
 }
+
+// Restore unfinished Ready transitions before dispatch, including runs
+// interrupted by a controller crash and CI waits parked across a restart.
+func (s *Service) recoverDrafts() {
+	rows, err := s.Store.DB.QueryContext(s.ctx, "SELECT id FROM runs WHERE json_extract(CAST(data AS TEXT),'$.publication.ready_pending')=1")
+	if err != nil {
+		log.Printf("pending Draft lookup: %v", err)
+		return
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			log.Printf("pending Draft lookup: %v", err)
+			break
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		log.Printf("pending Draft lookup: %v", err)
+	}
+	for _, id := range ids {
+		if s.ctx.Err() != nil {
+			return
+		}
+		if err = s.Engine.Publication.ReconcileDraft(s.ctx, id); err != nil {
+			log.Printf("Draft recovery for %s failed: %v", id, err)
+		}
+	}
+}
+
 func (s *Service) Loop() {
+	s.recoverDrafts()
 	var background sync.WaitGroup
 	background.Go(s.watchFeedback)
 	if len(s.Writers) > 0 {
@@ -601,7 +643,7 @@ func (s *Service) schedule() {
 	if err != nil {
 		return
 	}
-	for _, item := range queue {
+	for i, item := range queue {
 		r := item.Run
 		if _, ok := s.active[r.ID]; ok {
 			continue
@@ -644,7 +686,13 @@ func (s *Service) schedule() {
 				break
 			}
 		}
-		for _, other := range queue {
+		// Ordinary work yields to every reservation. For overlapping
+		// persisted waits, only the earlier FIFO reservation has priority.
+		reservations := queue
+		if r.NextPoll > 0 {
+			reservations = queue[:i]
+		}
+		for _, other := range reservations {
 			if other.Run.NextPoll > 0 && conflicts(other.Run, r) {
 				conflict = true
 				break

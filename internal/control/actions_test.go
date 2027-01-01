@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -176,5 +177,49 @@ func feedbackFixture(t *testing.T, auto bool, mode string) {
 	}
 	if rt.calls != 3 || after.Status != "queued" || after.Phase != "implement" || after.FeedbackSource != "mr_feedback" || len(after.Notes) != 1 || !strings.Contains(after.Feedback, "nil input") || after.Publication.Ready || len(after.Gates) != 1 || after.Publication.MRIID != 11 {
 		t.Fatalf("invalid feedback transition: %+v", after)
+	}
+}
+
+func TestRecoverPendingDraft(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	t.Setenv("DRAFT_TEST", "fixture")
+	r := contract.Run{ID: contract.ID(), Status: "running", Phase: "verify_delivery", Publish: true, CandidateSHA: "candidate", Branch: "feature",
+		Publication: &contract.Publication{MRIID: 11, UserID: 7, CandidateSHA: "candidate", Ready: true, ReadyPending: true}}
+	r.Profile.GitLab = &contract.GitLab{BaseURL: "https://gitlab.fixture", AuthEnv: "DRAFT_TEST", ProjectID: 42, TargetBranch: "main"}
+	if _, err = db.Create(ctx, r, contract.ID(), "seed", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s := New(ctx, db)
+	defer s.Shutdown()
+	title := "test"
+	puts := 0
+	s.Engine.Publication.HTTP.Transport = jiraTransport(func(q *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(q.URL.Path, "/merge_requests/11") {
+			t.Fatal(q.URL)
+		}
+		if q.Method == "PUT" {
+			var input struct{ Title string }
+			if err := json.NewDecoder(q.Body).Decode(&input); err != nil {
+				t.Fatal(err)
+			}
+			title = input.Title
+			puts++
+		}
+		b, _ := json.Marshal(map[string]any{"iid": 11, "source_project_id": 42, "target_project_id": 42, "project_id": 42, "source_branch": "feature", "target_branch": "main", "state": "opened", "sha": "candidate", "web_url": "https://gitlab.fixture/mr/11", "author": map[string]int{"id": 7}, "title": title, "draft": strings.HasPrefix(title, "Draft:")})
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+	})
+	s.recoverDrafts()
+	s.recoverDrafts()
+	got, err := db.Get(ctx, r.ID)
+	if err != nil || got.Status != "interrupted" || got.Publication.Ready || got.Publication.ReadyPending || title != "Draft: test" || puts != 1 {
+		t.Fatalf("recovery: %v status=%s publication=%+v title=%s puts=%d", err, got.Status, got.Publication, title, puts)
 	}
 }

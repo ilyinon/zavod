@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -70,8 +71,48 @@ func (s *Store) NextJira(ctx context.Context) (JiraEvent, error) {
  RETURNING id,run_id,kind,ref,posted,attempts`).Scan(&e.ID, &e.RunID, &e.Kind, &e.Ref, &e.Posted, &e.Attempts)
 	return e, err
 }
+
+var ErrJiraSuperseded = errors.New("newer issue run")
+
+// The FIFO insertion order covers manual runs, batches and explicit requeues.
+// A later cancellation must not silently give an older MR control of Jira.
+func jiraSuperseded(ctx context.Context, q queryRow, e JiraEvent) (bool, error) {
+	switch e.Kind {
+	case "progress", "review", "done":
+	default:
+		return false, nil
+	}
+	var newer bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM runs AS old JOIN runs AS next ON next.rowid > old.rowid
+ WHERE old.id=?
+ AND rtrim(json_extract(CAST(next.data AS TEXT),'$.profile.sources.jira.url'),'/')=rtrim(json_extract(CAST(old.data AS TEXT),'$.profile.sources.jira.url'),'/')
+ AND json_extract(CAST(next.data AS TEXT),'$.documents[0].id')=json_extract(CAST(old.data AS TEXT),'$.documents[0].id'))`, e.RunID).Scan(&newer)
+	return newer, err
+}
+
+func (s *Store) JiraSuperseded(ctx context.Context, e JiraEvent) (bool, error) {
+	return jiraSuperseded(ctx, s.DB, e)
+}
+
 func (s *Store) PostingJira(ctx context.Context, e JiraEvent, posted bool) error {
-	res, err := s.DB.ExecContext(ctx, "UPDATE jira_outbox SET posted=? WHERE id=? AND state='pending'", posted, e.ID)
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Admission can race remote transition discovery. Check the owner in
+	// the same transaction that commits the POST intent.
+	if posted {
+		newer, err := jiraSuperseded(ctx, tx, e)
+		if err != nil {
+			return err
+		}
+		if newer {
+			return ErrJiraSuperseded
+		}
+	}
+	res, err := tx.ExecContext(ctx, "UPDATE jira_outbox SET posted=? WHERE id=? AND state='pending'", posted, e.ID)
 	if err != nil {
 		return err
 	}
@@ -79,7 +120,7 @@ func (s *Store) PostingJira(ctx context.Context, e JiraEvent, posted bool) error
 	if err != nil || n != 1 {
 		return fmt.Errorf("missing Jira operation")
 	}
-	return nil
+	return tx.Commit()
 }
 
 // Resume can win the race with a worker holding a pre-cancel lease.

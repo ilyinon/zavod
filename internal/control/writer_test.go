@@ -19,6 +19,16 @@ type jiraTransport func(*http.Request) (*http.Response, error)
 
 func (f jiraTransport) RoundTrip(q *http.Request) (*http.Response, error) { return f(q) }
 func TestJiraOutbox(t *testing.T) {
+	testJiraOutbox(t, "")
+}
+
+func TestJiraDoneRequiresCurrentRun(t *testing.T) {
+	for _, when := range []string{"before_merge", "during_transition_lookup"} {
+		t.Run(when, func(t *testing.T) { testJiraOutbox(t, when) })
+	}
+}
+
+func testJiraOutbox(t *testing.T, requeue string) {
 	ctx := context.Background()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
@@ -40,6 +50,16 @@ func TestJiraOutbox(t *testing.T) {
 	r := contract.Run{ID: contract.ID(), Key: "A-1", JiraRoute: contract.Digest(route), Documents: []contract.Document{{ID: "42", URL: "https://jira.example/browse/A-1"}}, Phase: "implement", Status: "running", InputVersion: "v1", Publish: true, Branch: "feature", CandidateSHA: "sha"}
 	r.Profile.Sources = &contract.Sources{Jira: ep, Writeback: true}
 	r.Profile.GitLab = &contract.GitLab{ProjectID: 4, BaseURL: route.GitLabURL, AuthEnv: "GL_TEST", TargetBranch: "main"}
+	nextID := contract.ID()
+	startNext := func() {
+		next := r
+		next.ID, next.Branch, next.CandidateSHA = nextID, "feature2", "newsha"
+		next.Phase, next.InputVersion = "checks", "v2"
+		claim := &store.Claim{Source: ep.URL, Issue: "42", Generation: 1, Daily: 10, Queued: 5}
+		if _, err := db.CreateWithClaim(ctx, next, contract.ID(), "next", nil, claim); err != nil {
+			t.Fatal(err)
+		}
+	}
 	status := 1
 	posts := 0
 	state := "opened"
@@ -88,6 +108,9 @@ func TestJiraOutbox(t *testing.T) {
 		case "/rest/api/2/issue/A-1":
 			return response(map[string]any{"key": "A-1", "id": "42", "fields": map[string]any{"status": map[string]string{"id": fmt.Sprint(status)}}})
 		case "/rest/api/2/issue/42/transitions":
+			if status == 3 && requeue == "during_transition_lookup" {
+				startNext()
+			}
 			if changeDuringLookup {
 				draft = true
 			}
@@ -191,8 +214,22 @@ func TestJiraOutbox(t *testing.T) {
 	if status != 3 {
 		t.Fatal("unmerged issue closed")
 	}
+	if requeue == "before_merge" {
+		startNext()
+	}
 	state = "merged"
 	work("done")
+	if requeue != "" {
+		newer, err := db.Get(ctx, nextID)
+		if err != nil || newer.Status != "running" || !newer.Scheduled {
+			t.Fatalf("missing requeue: %v %s", err, newer.Status)
+		}
+		rows, err := db.JiraStatus(ctx, r.ID)
+		if err != nil || len(rows) != 5 || rows[4].State != "skipped" || rows[4].Detail != "newer issue run" || status != 3 || posts != 4 {
+			t.Fatalf("superseded Done: status=%d posts=%d rows=%+v err=%v", status, posts, rows, err)
+		}
+		return
+	}
 	work("done")
 	events, err := db.JiraStatus(ctx, r.ID)
 	if err != nil || len(events) != 5 || status != 4 || posts != 5 {

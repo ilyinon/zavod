@@ -74,6 +74,8 @@ Create an empty intake.pause file in the controller data directory to stop admis
 
 ## Jira writes
 
+Only the newest admitted run for a Jira URL and immutable issue ID can start a workflow transition. This includes manual imports and explicit requeues. A newer run supersedes old In Progress, Review and Done requests even if the newer run is later cancelled. Superseded transitions appear as skipped with the reason `newer issue run`. A POST already committed for dispatch cannot be recalled.
+
 Three independent switches are required. Load trusted routes with `serve --jira-writes /work/routes.json`, set `sources.writeback` to true in the run profile and enable GitLab publication with `--publish`, `run publish` or scheduler `auto_publish`. Local-only runs do not queue writes. The In Progress transition is emitted when entering implementation with publication enabled. Publishing a completed local run later does not replay an earlier state.
 
 Use a separate Jira service account with access only to the intended projects, transitions, external links and comments. The route's Jira URL and edition must match the reader and its token variable must differ. For Cloud set email_env as well. Store the file outside the target repository. Use status IDs from your own Jira workflow.

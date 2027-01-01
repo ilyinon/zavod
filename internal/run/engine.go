@@ -80,6 +80,11 @@ func (e *Engine) Execute(ctx context.Context, id string) {
 		if err == nil {
 			continue
 		}
+		// Errors can occur before Observe (deadline, inputs, local gates)
+		// or after it, including on a later poll of a provisional Ready MR.
+		if cleanupErr := e.Publication.ReconcileDraft(ctx, id); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
 		category := "execution_error"
 		jobID := ""
 		budget := ""
@@ -234,6 +239,11 @@ func (e *Engine) localGates(ctx context.Context, r contract.Run) error {
 func (e *Engine) step(ctx context.Context, r contract.Run) error {
 	if r.RefreshOnly {
 		return e.refreshRemote(ctx, r)
+	}
+	if r.Publication != nil && r.Publication.ReadyPending && (r.Sync != nil || (r.Phase != "await_ci" && r.Phase != "verify_delivery")) {
+		// A source refresh or target sync can start a new plan without
+		// returning a terminal error from the preceding CI poll.
+		return e.Publication.ReconcileDraft(ctx, r.ID)
 	}
 	if r.Sync != nil {
 		return e.finishSync(ctx, r)
@@ -434,7 +444,11 @@ func (e *Engine) finishDelivery(ctx context.Context, r contract.Run, status stri
 	if r.Publication.DeliveredAt == "" {
 		r.Publication.DeliveredAt = contract.Now()
 	}
-	data, err := json.Marshal(current.Publication)
+	// The artifact describes a committed delivery. Retain the recovery
+	// intent on the live publication through final remote verification.
+	evidence := *r.Publication
+	evidence.ReadyPending = false
+	data, err := json.Marshal(evidence)
 	if err != nil {
 		return err
 	}
@@ -452,6 +466,7 @@ func (e *Engine) finishDelivery(ctx context.Context, r contract.Run, status stri
 		current.CIDeadline = 0
 		current.Status = status
 		current.Publication.DeliveredAt = r.Publication.DeliveredAt
+		current.Publication.ReadyPending = false
 		for i := range current.Notes {
 			current.Notes[i].Pending = false
 		}

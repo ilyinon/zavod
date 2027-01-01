@@ -74,6 +74,11 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 		}
 		return finish("skipped", "superseded", 0)
 	}
+	if newer, err := s.Store.JiraSuperseded(ctx, e); err != nil {
+		return err
+	} else if newer {
+		return finish("skipped", store.ErrJiraSuperseded.Error(), 0)
+	}
 	if !currentEffect(r, e) {
 		return inactive(r)
 	}
@@ -164,6 +169,9 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 		return inactive(fresh)
 	}
 	if err = s.Store.PostingJira(ctx, e, true); err != nil {
+		if errors.Is(err, store.ErrJiraSuperseded) {
+			return finish("skipped", err.Error(), 0)
+		}
 		return err
 	}
 	if err = c.Apply(ctx, m); err != nil {
