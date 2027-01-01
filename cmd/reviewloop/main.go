@@ -1,0 +1,554 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+	"reviewloop/internal/contract"
+	"reviewloop/internal/control"
+	"reviewloop/internal/dashboard"
+	"reviewloop/internal/process"
+	"reviewloop/internal/provider"
+	"reviewloop/internal/store"
+)
+
+func main() {
+	if len(os.Args) == 3 && os.Args[1] == "__worker" {
+		if err := process.Worker(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if err := root().Execute(); err != nil {
+		var typed *contract.Error
+		if !errors.As(err, &typed) {
+			typed = &contract.Error{Code: "invalid_input", Message: err.Error()}
+		}
+		_ = json.NewEncoder(os.Stderr).Encode(typed)
+		if typed.Code == "revision_conflict" {
+			os.Exit(2)
+		}
+		os.Exit(1)
+	}
+}
+
+type cli struct {
+	dir       string
+	json      bool
+	requestID string
+	revision  int64
+}
+
+func defaultDir() string {
+	home, _ := os.UserHomeDir()
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(home, "Library", "Application Support", "reviewloop")
+	}
+	if value := os.Getenv("XDG_DATA_HOME"); value != "" {
+		return filepath.Join(value, "reviewloop")
+	}
+	return filepath.Join(home, ".local", "share", "reviewloop")
+}
+func defaultProfilePath() string {
+	configDir := os.Getenv("XDG_CONFIG_HOME")
+	if configDir == "" {
+		home, _ := os.UserHomeDir()
+		configDir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(configDir, "reviewloop", "profiles", "default.json")
+}
+
+func root() *cobra.Command {
+	c := &cli{revision: -1}
+	root := &cobra.Command{Use: "reviewloop", Short: "Локальный цикл реализации и независимого ревью", SilenceUsage: true, SilenceErrors: true}
+	root.PersistentFlags().StringVar(&c.dir, "data-dir", defaultDir(), "Каталог состояния")
+	root.PersistentFlags().BoolVar(&c.json, "json", false, "JSON в stdout")
+	root.PersistentFlags().StringVar(&c.requestID, "request-id", "", "UUID операции для повтора")
+	root.PersistentFlags().Int64Var(&c.revision, "expected-revision", -1, "Ожидаемая версия состояния")
+	root.PersistentPostRun = func(cmd *cobra.Command, args []string) {}
+	serve := &cobra.Command{Use: "serve", Short: "Запустить контроллер"}
+	listen := serve.Flags().String("listen", "127.0.0.1:8787", "Loopback адрес HTTP")
+	maxRuns := serve.Flags().Int("max-runs", 2, "Лимит активных запусков")
+	serve.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+		return serveController(cmd.Context(), c.dir, *listen, *maxRuns)
+	})
+	root.AddCommand(serve)
+	runs := &cobra.Command{Use: "run"}
+	root.AddCommand(runs)
+	start := &cobra.Command{Use: "start", Short: "Создать запуск"}
+	repo := start.Flags().String("repo", "", "Путь к репозиторию")
+	base := start.Flags().String("base", "HEAD", "Git base ref")
+	key := start.Flags().String("key", "", "Ключ задачи")
+	task := start.Flags().String("task", "", "Markdown задачи")
+	profile := start.Flags().String("profile", defaultProfilePath(), "JSON профиля")
+	branch := start.Flags().String("branch", "", "Source branch")
+	reviewMode := start.Flags().String("review-mode", string(contract.ReviewStrict), "Режим ревью: strict или standard")
+	publish := start.Flags().Bool("publish", false, "Разрешить публикацию в GitLab")
+	start.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+		p, err := readProfile(*profile)
+		if err != nil {
+			return err
+		}
+		text, err := os.ReadFile(*task)
+		if err != nil {
+			return err
+		}
+		absolute, _ := filepath.Abs(*repo)
+		source, _ := filepath.Abs(*task)
+		input := contract.CreateRun{OperationID: c.operationID(), Key: *key, Repo: absolute, Base: *base, Task: string(text), TaskSource: source, Profile: p, Branch: *branch, Publish: *publish, ReviewMode: contract.ReviewMode(*reviewMode)}
+		return c.call(cmd.Context(), "POST", "/runs", input)
+	})
+	runs.AddCommand(start)
+	for _, name := range []string{"status", "list"} {
+		name := name
+		command := &cobra.Command{Use: name + map[string]string{"status": " RUN_ID"}[name], Args: cobra.NoArgs}
+		if name == "status" {
+			command.Args = cobra.ExactArgs(1)
+		}
+		command.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+			path := "/runs"
+			if len(args) > 0 {
+				path += "/" + args[0]
+			}
+			return c.call(cmd.Context(), "GET", path, nil)
+		})
+		runs.AddCommand(command)
+	}
+	for _, name := range []string{"resume", "cancel", "answer", "approve-plan", "check-changes", "set-review-mode", "extend", "publish", "refresh"} {
+		name := name
+		command := &cobra.Command{Use: name + " RUN_ID", Args: cobra.ExactArgs(1)}
+		reason := command.Flags().String("reason", "", "Причина действия")
+		file := command.Flags().String("file", "", "Markdown уточнения")
+		planVersion := command.Flags().String("plan-version", "", "Точная версия плана")
+		budget := command.Flags().String("budget", "", "Вид бюджета")
+		add := command.Flags().Int("add", 0, "Дополнительный лимит")
+		jobID := command.Flags().String("job-id", "", "Идентификатор работы")
+		remote := command.Flags().Bool("remote", false, "Обновить GitLab readback")
+		var mode string
+		if name == "set-review-mode" {
+			command.Flags().StringVar(&mode, "review-mode", "", "Режим ревью: strict или standard")
+			_ = command.MarkFlagRequired("review-mode")
+		}
+		command.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+			id := args[0]
+			revision := c.revision
+			if revision < 0 {
+				var r contract.Run
+				if err := c.request(cmd.Context(), "GET", "/runs/"+id, nil, &r); err != nil {
+					return err
+				}
+				revision = r.Revision
+			}
+			action := contract.Action{OperationID: c.operationID(), ExpectedRevision: revision, Action: strings.ReplaceAll(name, "-", "_")}
+			action.Params.Reason = *reason
+			action.Params.PlanVersion = *planVersion
+			action.Params.Budget = *budget
+			action.Params.Add = *add
+			action.Params.JobID = *jobID
+			action.Params.ReviewMode = contract.ReviewMode(mode)
+			if name == "answer" {
+				data, err := os.ReadFile(*file)
+				if err != nil {
+					return err
+				}
+				action.Params.Text = string(data)
+				action.Params.SourceLabel = *file
+			}
+			if name == "refresh" {
+				if !*remote {
+					return fmt.Errorf("refresh требует --remote")
+				}
+				action.Action = "refresh_remote"
+			}
+			return c.call(cmd.Context(), "POST", "/runs/"+id+"/actions", action)
+		})
+		runs.AddCommand(command)
+	}
+	events := &cobra.Command{Use: "events RUN_ID", Args: cobra.ExactArgs(1)}
+	after := events.Flags().Int64("after", 0, "Последний sequence")
+	follow := events.Flags().Bool("follow", false, "Наблюдать до завершения или остановки")
+	events.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+		path := fmt.Sprintf("/events?scope=%s&after=%d", args[0], *after)
+		if !*follow {
+			return c.call(cmd.Context(), "GET", path+"&once=1", nil)
+		}
+		client, err := c.client(cmd.Context())
+		if err != nil {
+			return err
+		}
+		client.Timeout = 0
+		req, err := http.NewRequestWithContext(cmd.Context(), "GET", "http://unix/api/v1"+path, nil)
+		if err != nil {
+			return err
+		}
+		response, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer response.Body.Close()
+		scanner := bufio.NewScanner(response.Body)
+		scanner.Buffer(make([]byte, 4096), 8<<20)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var event contract.Event
+			if err = json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event); err != nil {
+				return err
+			}
+			if err = c.print(event); err != nil {
+				return err
+			}
+			if event.Type == "run.changed" || event.Type == "control.applied" {
+				var run contract.Run
+				if json.Unmarshal(event.Data, &run) == nil && run.Status != "running" && run.Status != "queued" {
+					return nil
+				}
+			}
+		}
+		return scanner.Err()
+	})
+	runs.AddCommand(events)
+	batch := &cobra.Command{Use: "batch"}
+	root.AddCommand(batch)
+	batchStart := &cobra.Command{Use: "start"}
+	manifest := batchStart.Flags().String("manifest", "", "JSON manifest")
+	batchStart.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+		data, err := os.ReadFile(*manifest)
+		if err != nil {
+			return err
+		}
+		var input contract.BatchRequest
+		if err = contract.Decode(data, &input); err != nil {
+			return err
+		}
+		input.OperationID = c.operationID()
+		dir, err := filepath.Abs(filepath.Dir(*manifest))
+		if err != nil {
+			return err
+		}
+		for i := range input.Tasks {
+			t := &input.Tasks[i]
+			if !filepath.IsAbs(t.Repo) {
+				t.Repo = filepath.Join(dir, t.Repo)
+			}
+			if !filepath.IsAbs(t.Task) {
+				t.Task = filepath.Join(dir, t.Task)
+			}
+			if !filepath.IsAbs(t.Profile) {
+				t.Profile = filepath.Join(dir, t.Profile)
+			}
+		}
+		return c.call(cmd.Context(), "POST", "/batches", input)
+	})
+	batch.AddCommand(batchStart)
+	for _, name := range []string{"status", "pause", "resume"} {
+		name := name
+		command := &cobra.Command{Use: name + " BATCH_ID", Args: cobra.ExactArgs(1)}
+		command.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+			path := "/batches/" + args[0]
+			if name == "status" {
+				return c.call(cmd.Context(), "GET", path, nil)
+			}
+			var b contract.Batch
+			if err := c.request(cmd.Context(), "GET", path, nil, &b); err != nil {
+				return err
+			}
+			revision := c.revision
+			if revision < 0 {
+				revision = b.Revision
+			}
+			return c.call(cmd.Context(), "POST", path+"/actions", contract.Action{OperationID: c.operationID(), ExpectedRevision: revision, Action: name})
+		})
+		batch.AddCommand(command)
+	}
+	dashboardCommand := &cobra.Command{Use: "dashboard", RunE: c.wrap(func(cmd *cobra.Command, args []string) error {
+		var info map[string]string
+		if err := c.request(cmd.Context(), "GET", "/bootstrap", nil, &info); err != nil {
+			return err
+		}
+		opener := "xdg-open"
+		if runtime.GOOS == "darwin" {
+			opener = "open"
+		}
+		if err := exec.Command(opener, info["url"]).Start(); err != nil {
+			return err
+		}
+		return c.print(map[string]string{"url": info["url"]})
+	})}
+	root.AddCommand(dashboardCommand)
+	doctor := &cobra.Command{Use: "doctor"}
+	doctorProfile := doctor.Flags().String("profile", defaultProfilePath(), "Профиль для probes")
+	doctor.RunE = c.wrap(func(cmd *cobra.Command, args []string) error { return c.doctor(cmd.Context(), *doctorProfile) })
+	root.AddCommand(doctor)
+	return root
+}
+func (c *cli) operationID() string {
+	if c.requestID != "" {
+		return c.requestID
+	}
+	return contract.ID()
+}
+func (c *cli) wrap(fn func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		err := fn(cmd, args)
+		if err != nil {
+			var typed *contract.Error
+			if !errors.As(err, &typed) {
+				typed = &contract.Error{Code: "invalid_input", Message: err.Error()}
+			}
+			return typed
+		}
+		return err
+	}
+}
+func (c *cli) print(value any) error {
+	encoder := json.NewEncoder(os.Stdout)
+	if !c.json {
+		encoder.SetIndent("", "  ")
+	}
+	return encoder.Encode(value)
+}
+func readProfile(path string) (contract.Profile, error) {
+	var p contract.Profile
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return p, err
+	}
+	if err = contract.Decode(data, &p); err != nil {
+		return p, err
+	}
+	dir, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return p, err
+	}
+	for i, file := range p.ContextFiles {
+		if !filepath.IsAbs(file) {
+			p.ContextFiles[i] = filepath.Join(dir, file)
+		}
+	}
+	return p, p.Validate(false)
+}
+func (c *cli) client(ctx context.Context) (*http.Client, error) {
+	dir, err := filepath.Abs(c.dir)
+	if err != nil {
+		return nil, err
+	}
+	socket := filepath.Join(dir, "controller.sock")
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	if connection, err := net.DialTimeout("unix", socket, 100*time.Millisecond); err == nil {
+		connection.Close()
+		return client, nil
+	}
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	log, err := os.OpenFile(filepath.Join(dir, "controller.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, err
+	}
+	defer log.Close()
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	child := exec.Command(exe, "serve", "--data-dir", dir, "--listen", "127.0.0.1:0")
+	child.Stdout = log
+	child.Stderr = log
+	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err = child.Start(); err != nil {
+		return nil, err
+	}
+	_ = child.Process.Release()
+	for i := 0; i < 100; i++ {
+		connection, err := net.DialTimeout("unix", socket, 100*time.Millisecond)
+		if err == nil {
+			connection.Close()
+			return client, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return nil, fmt.Errorf("контроллер не запустился. См. %s", filepath.Join(dir, "controller.log"))
+}
+func (c *cli) request(ctx context.Context, method, path string, input, output any) error {
+	client, err := c.client(ctx)
+	if err != nil {
+		return err
+	}
+	var body io.Reader
+	if input != nil {
+		data, err := json.Marshal(input)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://unix/api/v1"+path, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	response, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(response.Body, 16<<20))
+	if err != nil {
+		return err
+	}
+	if response.StatusCode >= 400 {
+		var typed contract.Error
+		if json.Unmarshal(data, &typed) == nil && typed.Code != "" {
+			return &typed
+		}
+		return fmt.Errorf("HTTP %d: %s", response.StatusCode, data)
+	}
+	return json.Unmarshal(data, output)
+}
+func (c *cli) call(ctx context.Context, method, path string, input any) error {
+	var value any
+	if err := c.request(ctx, method, path, input, &value); err != nil {
+		return err
+	}
+	return c.print(value)
+}
+func (c *cli) doctor(ctx context.Context, path string) error {
+	p, err := readProfile(path)
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "reviewloop-doctor-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	marker := contract.ID()
+	if err = process.Atomic(filepath.Join(dir, "marker.txt"), []byte(marker), 0600); err != nil {
+		return err
+	}
+	client := provider.New()
+	reports := []map[string]any{}
+	seen := map[string]bool{}
+	for _, role := range contract.Roles {
+		m := p.Models[role]
+		key := m.Connection + "/" + m.Model
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		probe := p
+		probe.Models = map[string]contract.Model{"planner": m}
+		j := contract.Job{ID: contract.ID(), AttemptID: contract.ID(), Role: "planner", Target: marker}
+		result, _, callErr := client.Call(ctx, provider.Request{Job: j, Profile: probe, Root: dir, ExecutionDir: filepath.Join(dir, "execution"), Prompt: "Прочитай marker.txt. Верни JSON с plan_markdown равным содержимому файла и blockers=[]"})
+		ok := callErr == nil && strings.Contains(string(result), marker)
+		message := ""
+		if callErr != nil {
+			message = callErr.Error()
+		}
+		reports = append(reports, map[string]any{"connection": m.Connection, "model": m.Model, "read_and_schema": ok, "error": message})
+	}
+	return c.print(reports)
+}
+func serveController(parent context.Context, dir, listen string, maxRuns int) error {
+	if maxRuns < 1 {
+		return fmt.Errorf("max-runs должен быть положительным")
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "controller.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("контроллер уже работает")
+	}
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+		return fmt.Errorf("listen должен содержать loopback IP")
+	}
+	httpListener, err := net.Listen("tcp", listen)
+	if err != nil {
+		return err
+	}
+	defer httpListener.Close()
+	socketPath := filepath.Join(dir, "controller.sock")
+	if err = os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	socket, err := net.Listen("unix", socketPath)
+	if err != nil {
+		return err
+	}
+	defer socket.Close()
+	defer os.Remove(socketPath)
+	if err = os.Chmod(socketPath, 0600); err != nil {
+		return err
+	}
+	ctx, cancel := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	database, err := store.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+	if err = database.Recover(ctx); err != nil {
+		return err
+	}
+	service := control.New(ctx, database)
+	service.MaxRuns = maxRuns
+	go service.Loop()
+	server := &dashboard.Server{Service: service, Token: contract.ID() + contract.ID(), URL: "http://" + httpListener.Addr().String()}
+	handler := server.Handler()
+	httpServer := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, BaseContext: func(net.Listener) context.Context { return ctx }}
+	rpcServer := &http.Server{Handler: server.RPCHandler(), ReadHeaderTimeout: 5 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
+	errorsChannel := make(chan error, 2)
+	go func() { errorsChannel <- httpServer.Serve(httpListener) }()
+	go func() { errorsChannel <- rpcServer.Serve(socket) }()
+	slog.Info("ReviewLoop запущен", "url", server.URL, "data_dir", dir)
+	select {
+	case <-ctx.Done():
+	case err = <-errorsChannel:
+		cancel()
+	}
+	shutdown, stop := context.WithTimeout(context.Background(), 15*time.Second)
+	defer stop()
+	dashboard.Shutdown(shutdown, httpServer, rpcServer)
+	service.Shutdown()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}

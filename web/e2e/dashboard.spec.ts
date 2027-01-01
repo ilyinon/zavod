@@ -1,0 +1,358 @@
+import { expect, test } from "@playwright/test";
+
+test("real controller, plan approval, graph and verified local result", async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "BROWSER-1", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Одобрить план", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Новый запуск" }).click();
+  const create = page.getByRole("dialog");
+  await expect(create.getByRole("combobox", { name: "Режим ревью" })).toHaveValue("strict");
+  await create.getByRole("button", { name: "Закрыть" }).click();
+
+  const detailsToggle = page.getByRole("button", { name: "Детали", exact: true });
+  await expect(detailsToggle).toHaveAttribute("aria-expanded", "false");
+  const modeToggle = page.getByRole("button", { name: "Режим ревью · Строгий" });
+  await expect(modeToggle).toBeHidden();
+  await detailsToggle.click();
+  await expect(detailsToggle).toHaveAttribute("aria-expanded", "true");
+  await modeToggle.click();
+  const mode = page.getByRole("dialog");
+  await mode.getByRole("combobox", { name: "Режим ревью" }).selectOption("standard");
+  await mode.getByRole("button", { name: "Сохранить режим" }).click();
+  await expect(page.getByRole("button", { name: "Режим ревью · Стандартный" })).toBeVisible();
+  await detailsToggle.click();
+  await page.getByRole("tab", { name: "План", exact: true }).click();
+  await expect(
+    page.getByText("Добавить implemented.txt и проверить его содержимое.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Одобрить план", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await dialog
+    .getByRole("button", { name: "Одобрить план", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+  await expect(
+    page.locator(".heading-row").getByText("Проверено локально"),
+  ).toBeVisible();
+  await page.getByRole("tab", { name: "Ревью", exact: true }).click();
+  await expect(page.locator("tbody tr")).toHaveCount(8);
+  await page.getByRole("tab", { name: "Логи", exact: true }).click();
+  await expect(page.getByLabel("Вывод работы")).toBeVisible();
+  await page.getByRole("tab", { name: "Граф", exact: true }).click();
+  await expect(page.getByLabel("Лимиты запуска, использовано из лимита")).toBeVisible();
+  const stages = page.getByRole("list", { name: "Этапы запуска" });
+  await expect(page.getByRole("heading", { name: "Этапы запуска" })).toHaveCount(0);
+  await expect(stages.getByRole("button")).toHaveCount(9);
+  await stages.getByRole("button", { name: "Подготовка Завершено", exact: true }).click();
+  const preparation = page.getByRole("region", { name: "Содержимое этапа" });
+  await expect(preparation.getByRole("heading", { name: "Рабочая копия", exact: true })).toBeVisible();
+  await expect(preparation.getByText("Базовый коммит", { exact: true })).toBeVisible();
+  await expect(preparation.getByText("Профиль запуска", { exact: true })).toBeVisible();
+  await expect(preparation.getByText("Правила репозитория", { exact: true })).toBeVisible();
+  await preparation.getByText("Текст задачи", { exact: true }).click();
+  await expect(preparation.locator("pre.document")).toHaveText("Добавить implemented.txt");
+  const details = page.getByRole("complementary", { name: "Детали узла" });
+  await stages.getByRole("button", { name: "План Завершено", exact: true }).click();
+  await page.getByRole("button", { name: /^План для реализации .*Раунд ревью 1 .*Ревью пройдено$/ }).click();
+  await expect(details.getByRole("heading", { name: "План для реализации" })).toBeVisible();
+  await details.getByText("План этой работы", { exact: true }).click();
+  await expect(details.locator("pre.document:visible")).toHaveText("Добавить implemented.txt и проверить его содержимое.");
+  await stages.getByRole("button", { name: "Реализация Завершено" }).click();
+  await page.getByRole("button", { name: /^test: implement task Реализовано Автор · Раунд 1/ }).click();
+  await expect(details.getByRole("heading", { name: "test: implement task" })).toBeVisible();
+  await expect(details.getByText("Реализовано", { exact: true })).toBeVisible();
+  await stages.getByRole("button", { name: "Проверки Завершено", exact: true }).click();
+  const checks = page.getByRole("region", { name: "Содержимое этапа" });
+  await expect(checks.getByText("Проверки сохранённого коммита пройдены", { exact: true })).toBeVisible();
+  await expect(checks.getByText("Пройдена", { exact: true })).toBeVisible();
+  await expect(checks.getByText(/Код выхода 0/)).toBeVisible();
+  await checks.getByLabel("Вывод команды sh -c test -f implemented.txt").click();
+  await expect(checks.locator("pre.document")).toHaveText("Вывод пуст.");
+  await stages.getByRole("button", { name: "Ревью кода Завершено" }).click();
+  await expect(details.getByRole("region", { name: "Ход ревью" })).toBeVisible();
+  await expect(details.getByText("Получено 4 из 4 отчётов")).toBeVisible();
+  await page.getByRole("button", { name: /^Проверка корректности кода .*Завершено$/ }).click();
+  await expect(details.getByRole("heading", { name: "Проверка корректности кода" })).toBeVisible();
+  await expect(details.getByRole("heading", { name: "Результат ревьюера" })).toBeVisible();
+  await expect(details.getByText("Ответ модели")).toBeVisible();
+  await expect(details.getByText("Попытки модели")).toBeVisible();
+  await details.getByRole("button", { name: "Открыть лог" }).click();
+  await expect(page.getByRole("combobox", { name: "Работа" }).locator("option:checked")).toHaveText(/^Корректность · /);
+  await page.getByRole("tab", { name: "Граф", exact: true }).click();
+  await stages.getByRole("button", { name: "Ревью кода Завершено" }).click();
+  await page.getByRole("button", { name: "К текущему этапу" }).click();
+  await expect(stages.locator('[aria-current="step"]')).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("tab", { name: "История", exact: true }).click();
+  const round = page.locator(".history-round").filter({ has: page.getByRole("heading", { name: "Раунд 1", exact: true }) });
+  await expect(round.getByText("test: implement task", { exact: true })).toBeVisible();
+  await expect(round.getByText("Реализовано", { exact: true })).toBeVisible();
+  await expect(round.getByText("Принято", { exact: true })).toBeVisible();
+  await expect(page.getByText("control.applied", { exact: true })).toHaveCount(0);
+  await page.getByText("Технический журнал", { exact: true }).click();
+  await expect(page.getByText("control.applied", { exact: true }).first()).toBeVisible();
+  await round.getByRole("button", { name: /^Срез #/ }).click();
+  await expect(page.getByText(/Исторический срез №/)).toBeVisible();
+  await page.getByRole("button", { name: "К текущему состоянию" }).click();
+  await expect(page.getByText(/Исторический срез №/)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("local HTTP blocks cross-origin mutations", async ({ request }) => {
+  const response = await request.post("/api/v1/runs", {
+    headers: { Origin: "https://foreign.example" },
+    data: {},
+  });
+  expect(response.status()).toBe(403);
+});
+
+
+test("long review findings stay collapsed and readable on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const title = "JSON-ответ с ошибкой может быть принят за пустой список прав и скрыть причину отказа в доступе";
+  const finding = {
+    id: "fixture-finding",
+    title,
+    severity: "major",
+    location: "internal/adapter/teamcity/adapter.go:245",
+    scenario: "Сервис получает ошибку в теле ответа.",
+    impact: "Причина отказа теряется.",
+    evidence: "Проверено на фикстуре.",
+    suggested_fix: "Проверить форму ответа.",
+  };
+  await page.route("**/api/v1/snapshot", async (route) => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    snapshot.runs[0].findings = [finding];
+    snapshot.runs[0].decisions = [{ finding_id: finding.id, verdict: "confirmed", evidence: "Проверка арбитра." }];
+    await route.fulfill({ response, json: snapshot });
+  });
+  await page.route("**/api/v1/runs/*/graph", async (route) => {
+    const response = await route.fetch();
+    const graph = await response.json();
+    const stage = graph.nodes.find((node: { kind: string; status: string }) =>
+      node.kind === "stage" && !["succeeded", "pending"].includes(node.status),
+    ).id;
+    graph.nodes.push({
+      id: finding.id, kind: "finding", stage, label: title,
+      status: "major", finding_id: finding.id, artifact_ids: [],
+    }, {
+      id: "fixture-decision", kind: "decision", stage, label: "confirmed",
+      status: "confirmed", finding_id: finding.id, artifact_ids: [],
+    });
+    await route.fulfill({ response, json: graph });
+  });
+  await page.goto("/");
+  const runNavigation = page.getByRole("button", { name: /^Запуски/ });
+  await expect(runNavigation).toHaveAttribute("aria-expanded", "false");
+  await runNavigation.click();
+  await expect(page.getByRole("button", { name: "Новый запуск" })).toBeVisible();
+  await runNavigation.click();
+  await expect(page.getByRole("button", { name: "Новый запуск" })).toBeHidden();
+  const findings = page.locator(".findings-group");
+  await expect(findings.locator("summary")).toBeVisible();
+  const item = findings.getByRole("button", { name: new RegExp(title) });
+  await expect(item).toBeHidden();
+  await findings.locator("summary").click();
+  await item.click();
+  const details = page.getByRole("complementary", { name: "Детали узла" });
+  await expect(details.getByRole("heading", { name: title, exact: true })).toBeVisible();
+  await expect(details.getByText("Проверка арбитра.")).toBeVisible();
+  const horizontalOverflow = await page.evaluate(() =>
+    document.documentElement.scrollWidth > window.innerWidth,
+  );
+  expect(horizontalOverflow).toBe(false);
+});
+
+test("active work shows its objective and follows new tool events", async ({ page }) => {
+  const job = {
+    id: "activity-author",
+    role: "author",
+    kind: "implement",
+    target: "fixture",
+    round: 3,
+    status: "running",
+    attempts: 1,
+    attempt_limit: 3,
+    started_at: new Date().toISOString(),
+  };
+  await page.route("**/api/v1/snapshot", async (route) => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    Object.assign(snapshot.runs[0], {
+      phase: "implement",
+      status: "running",
+      stop: null,
+      feedback: JSON.stringify({ findings: [{ id: "fixture", title: "Сохранить детали ошибки" }] }),
+    });
+    await route.fulfill({ response, json: snapshot });
+  });
+  await page.route("**/api/v1/runs/*/graph", async (route) => {
+    const response = await route.fetch();
+    const graph = await response.json();
+    const index = graph.nodes.findIndex((node: { id: string }) => node.id === "implement");
+    graph.nodes.forEach((node: { kind: string; status: string }, i: number) => {
+      if (node.kind === "stage") node.status = i < index ? "succeeded" : i === index ? "running" : "pending";
+    });
+    graph.nodes.push({ ...job, kind: "job", stage: "implement", label: "author", job_id: job.id });
+    await route.fulfill({ response, json: graph });
+  });
+  await page.route("**/api/v1/runs/*/jobs", (route) => route.fulfill({ json: [job] }));
+  let finished = false;
+  await page.route("**/jobs/activity-author/log", (route) => {
+    const command = { id: "test", type: "command_execution", command: "go test ./..." };
+    const event = finished
+      ? { type: "item.completed", item: { ...command, status: "completed", exit_code: 0 } }
+      : { type: "item.started", item: { ...command, status: "in_progress" } };
+    return route.fulfill({ json: { content: JSON.stringify(event), size: 1, updated_at: new Date().toISOString() } });
+  });
+  await page.goto("/");
+  const current = page.locator(".run-current");
+  await expect(current.getByText("Реализация", { exact: true })).toBeVisible();
+  await expect(current.getByRole("button", { name: /Реализация/ })).toHaveCount(0);
+  const author = page.getByRole("button", { name: /^Исправление замечаний ревью Сохранить детали ошибки Автор · Раунд 3/ });
+  await expect(author).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Исправление замечаний ревью" })).toBeVisible();
+  const details = page.getByRole("region", { name: "Активность работы" });
+  await expect(details.getByText("Сохранить детали ошибки")).toBeVisible();
+  await expect(details.getByText("Выполняется команда", { exact: true })).toBeVisible();
+  await expect(details.getByText("go test ./...", { exact: true })).toBeVisible();
+  finished = true;
+  await expect(details.getByText("Команда завершилась", { exact: true })).toBeVisible();
+  await expect(details.getByText("Выполняется команда", { exact: true })).toHaveCount(0);
+});
+
+test("budget stop links to the finding that sent the run back", async ({ page }) => {
+  const finding = {
+    id: "blocking-finding", title: "Сохранить исходную причину ошибки",
+    severity: "minor", origin: "introduced", reviewer: "review_correctness",
+    location: "adapter.go:20", scenario: "Причина теряется.",
+  };
+  await page.route("**/api/v1/snapshot", async (route) => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    const run = snapshot.runs[0];
+    Object.assign(run, {
+      phase: "implement", status: "attention_required",
+      stop: {
+        category: "budget_exhausted", budget: "code_rounds", message: "Исчерпан бюджет code_rounds",
+        review_source: { stage: "code_review", round: 3, mode: "strict" },
+      },
+      feedback: JSON.stringify({ findings: [finding] }),
+      findings: [finding],
+      decisions: [{ finding_id: finding.id, verdict: "minor", evidence: "Арбитр подтвердил." }],
+    });
+    run.budgets.code_rounds = { consumed: 3, limit: 3 };
+    await route.fulfill({ response, json: snapshot });
+  });
+  await page.route("**/api/v1/runs/*/graph", async (route) => {
+    const response = await route.fetch();
+    const graph = await response.json();
+    graph.nodes.push({
+      id: finding.id, kind: "finding", stage: "implement",
+      label: finding.title, status: "major", finding_id: finding.id, artifact_ids: [],
+    });
+    await route.fulfill({ response, json: graph });
+  });
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Лимит исчерпан · Ревью кода" })).toBeVisible();
+  await expect(page.getByText(/Раунд исправлений 4 не начался/)).toBeVisible();
+  const reason = page.getByRole("region", { name: "Причина доработки" });
+  await expect(reason.getByText("Ревью кода · раунд 3")).toBeVisible();
+  await reason.getByText("Замечания к исправлению · 1").click();
+  await reason.getByRole("button", { name: finding.title }).click();
+  const details = page.getByRole("complementary", { name: "Детали узла" });
+  await expect(details.getByRole("heading", { name: finding.title })).toBeVisible();
+  await expect(details.getByText("Арбитр подтвердил.")).toBeVisible();
+});
+
+test("exhausted budgets show live totals and submit together", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const job = {
+    id: "blocked-review",
+    role: "review_correctness",
+    kind: "code_review",
+    target: "fixture",
+    round: 1,
+    status: "failed",
+    attempts: 3,
+    attempt_limit: 3,
+  };
+  await page.route("**/api/v1/snapshot", async (route) => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    Object.assign(snapshot.runs[0], {
+      phase: "code_review",
+      status: "attention_required",
+      stop: { category: "budget_exhausted", budget: "provider_attempts", job_id: job.id },
+      allowed_actions: ["extend"],
+      budgets: {
+        plan_rounds: { consumed: 5, limit: 5 },
+        check_cycles: { consumed: 7, limit: 7 },
+        code_rounds: { consumed: 7, limit: 7 },
+      },
+    });
+    await route.fulfill({ response, json: snapshot });
+  });
+  await page.route("**/api/v1/runs/*/jobs", (route) => route.fulfill({
+    json: [
+      job,
+      { ...job, id: "blocked-compatibility", role: "review_compatibility" },
+      { ...job, id: "verified", role: "review_minimalism", status: "succeeded" },
+      { ...job, id: "older", role: "review_consistency", round: 0 },
+    ],
+  }));
+  const submitted: unknown[] = [];
+  await page.route("**/api/v1/runs/*/actions", async (route) => {
+    submitted.push(route.request().postDataJSON());
+    await route.fulfill({ json: { accepted: true } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Расширить бюджет", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Расширить бюджет" });
+  await expect(dialog.getByRole("group")).toHaveCount(5);
+  await expect(dialog.getByRole("combobox")).toHaveCount(0);
+  await expect(dialog.getByText("Текущий лимит", { exact: true })).toHaveCount(5);
+  await expect(dialog.getByLabel("Новый лимит · План")).toHaveText("7");
+  await dialog.getByRole("spinbutton", { name: "Добавить · План", exact: true }).fill("0");
+  await expect(dialog.getByLabel("Новый лимит · План")).toHaveText("5");
+  await dialog.getByRole("spinbutton", { name: "Добавить · Проверки", exact: true }).fill("4");
+  await expect(dialog.getByLabel("Новый лимит · Проверки")).toHaveText("11");
+  const attempts = dialog.getByRole("group", { name: "Попытки модели · Корректность" });
+  await expect(attempts.getByText("Остановил запуск")).toBeVisible();
+  const addAttempts = attempts.getByRole("spinbutton");
+  const submit = dialog.getByRole("button", { name: "Применить и продолжить" });
+  await addAttempts.fill("0");
+  await expect(submit).toBeDisabled();
+  await addAttempts.fill("3");
+  await expect(attempts.getByLabel("Новый лимит · Попытки модели · Корректность")).toHaveText("6");
+  await expect(dialog.getByLabel("Причина")).toHaveCount(0);
+  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await submit.click();
+  await expect(dialog).not.toBeVisible();
+  expect(submitted).toEqual([
+    expect.objectContaining({
+      action: "extend",
+      params: {
+        extensions: [
+          { budget: "check_cycles", add: 4 },
+          { budget: "code_rounds", add: 2 },
+          { budget: "provider_attempts", add: 3, job_id: job.id },
+          { budget: "provider_attempts", add: 2, job_id: "blocked-compatibility" },
+        ],
+      },
+    }),
+  ]);
+});

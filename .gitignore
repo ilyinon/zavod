@@ -1,0 +1,8 @@
+/bin/
+/web/node_modules/
+/web/dist/
+/web/test-results/
+*.db*
+*.sock
+*.tsbuildinfo
+.DS_Store

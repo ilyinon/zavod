@@ -1,0 +1,150 @@
+package publication
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"reviewloop/internal/contract"
+	"reviewloop/internal/store"
+	"strings"
+	"testing"
+)
+
+type fixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f fixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func fixtureClient(t *testing.T, failed bool) (*Client, contract.Run, *store.Store, *bool) {
+	t.Helper()
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	secret := "audit-sensitive-token"
+	t.Setenv("AUDIT_GITLAB_TOKEN", secret)
+	t.Setenv("AUDIT_EXEC_SECRET", "execution-secret")
+	candidate := strings.Repeat("1", 40)
+	target := strings.Repeat("2", 40)
+	g := &contract.GitLab{BaseURL: "https://gitlab.audit", ProjectID: 42, AuthEnv: "AUDIT_GITLAB_TOKEN", TargetBranch: "main", RequiredJobs: []string{"unit"}, PipelineKind: "branch", TargetPolicy: "require_same_target"}
+	r := contract.Run{ID: contract.ID(), Branch: "reviewloop/audit", CandidateSHA: candidate, Status: "running", Profile: contract.Profile{GitLab: g}, Publication: &contract.Publication{UserID: 7, MRIID: 11, TargetSHA: target}}
+	r.Profile.Execution.SecretEnv = map[string]string{"SECRET": "AUDIT_EXEC_SECRET"}
+	if _, err = db.Create(context.Background(), r, contract.ID(), "audit", nil); err != nil {
+		t.Fatal(err)
+	}
+	client := New(db)
+	put := false
+	draft := true
+	client.HTTP.Transport = fixtureTransport(func(request *http.Request) (*http.Response, error) {
+		path := request.URL.Path
+		var value any
+		status := "success"
+		if failed {
+			status = "failed"
+		}
+		pipeline := Pipeline{ID: 25, SHA: candidate, Ref: r.Branch, Status: status, Source: "push"}
+		switch {
+		case strings.HasSuffix(path, "/merge_requests/11"):
+			if request.Method == "PUT" {
+				put = true
+				draft = false
+			}
+			value = map[string]any{"iid": 11, "project_id": 42, "source_branch": r.Branch, "target_branch": "main", "state": "opened", "sha": candidate, "web_url": "https://gitlab.audit/project/-/merge_requests/11", "author": map[string]int{"id": 7}, "draft": draft, "title": "Draft: audit", "detailed_merge_status": map[bool]string{true: "draft_status", false: "mergeable"}[draft]}
+		case strings.Contains(path, "/repository/branches/"):
+			sha := candidate
+			if strings.HasSuffix(path, "/main") {
+				sha = target
+			}
+			value = map[string]any{"commit": map[string]string{"id": sha}}
+		case strings.HasSuffix(path, "/merge_requests/11/pipelines"):
+			value = []Pipeline{pipeline}
+		case strings.HasSuffix(path, "/pipelines/25"):
+			value = pipeline
+		case strings.HasSuffix(path, "/pipelines/25/jobs"):
+			value = []map[string]any{{"id": 101, "name": "unit", "status": status, "pipeline": map[string]int{"id": 25}}}
+		case strings.HasSuffix(path, "/pipelines/25/bridges"):
+			value = []any{}
+		case strings.HasSuffix(path, "/jobs/101/trace"):
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("failed deployment token=" + secret + " execution-secret"))}, nil
+		default:
+			t.Fatalf("unexpected path %s", path)
+		}
+		data, _ := json.Marshal(value)
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+	})
+	return client, r, db, &put
+}
+func TestFreshDraftBecomesReady(t *testing.T) {
+	client, run, _, put := fixtureClient(t, false)
+	_, err := client.Observe(context.Background(), run, true)
+	if err != nil {
+		t.Fatalf("draft could not become ready: %v", err)
+	}
+	if !*put {
+		t.Fatal("ready update was not performed")
+	}
+
+}
+func TestCIErrorRedactsKnownSecrets(t *testing.T) {
+	client, run, db, _ := fixtureClient(t, true)
+	_, err := client.Observe(context.Background(), run, false)
+	var failure *contract.Error
+	if !errors.As(err, &failure) || failure.Code != "ci_failed" {
+		t.Fatalf("unexpected repro %v", err)
+	}
+	if strings.Contains(failure.Message, "audit-sensitive-token") || strings.Contains(failure.Message, "execution-secret") {
+		t.Fatal("CI error leaks token")
+	}
+	artifacts, err := db.Artifacts(context.Background(), run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range artifacts {
+		if a.Kind != "ci_failure" {
+			continue
+		}
+		_, data, err := db.Artifact(context.Background(), a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "audit-sensitive-token") || strings.Contains(string(data), "execution-secret") {
+			t.Fatal("artifact was not redacted")
+		}
+	}
+
+}
+
+func TestCITraceRedactedBeforeTruncation(t *testing.T) {
+	client, run, db, _ := fixtureClient(t, true)
+	original := client.HTTP.Transport
+	secret := "audit-sensitive-token"
+	prefix := secret[:len(secret)-1]
+	client.HTTP.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/jobs/101/trace") {
+			trace := strings.Repeat("x", (64<<10)-len(secret)+1) + secret + " trailer"
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(trace))}, nil
+		}
+		return original.RoundTrip(req)
+	})
+	_, err := client.Observe(context.Background(), run, false)
+	if err == nil || strings.Contains(err.Error(), prefix) {
+		t.Fatalf("secret fragment leaked in error: %v", err)
+	}
+	artifacts, err := db.Artifacts(context.Background(), run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range artifacts {
+		if a.Kind != "ci_failure" {
+			continue
+		}
+		_, data, err := db.Artifact(context.Background(), a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), prefix) {
+			t.Fatal("secret fragment leaked in artifact")
+		}
+	}
+}

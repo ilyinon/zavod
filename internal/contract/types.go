@@ -1,0 +1,316 @@
+package contract
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+var Reviewers = []string{"review_correctness", "review_compatibility", "review_minimalism", "review_consistency"}
+var Roles = append([]string{"planner", "author", "adjudicator", "diagnostician"}, Reviewers...)
+
+func ID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	b[6] = b[6]&15 | 64
+	b[8] = b[8]&63 | 128
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+func Hash(data []byte) string { sum := sha256.Sum256(data); return hex.EncodeToString(sum[:]) }
+func Digest(value any) string {
+	data, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	return Hash(data)
+}
+func Now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+func ValidID(value string) bool {
+	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
+		return false
+	}
+	_, err := hex.DecodeString(strings.ReplaceAll(value, "-", ""))
+	return err == nil
+}
+
+type Error struct {
+	Code        string `json:"code"`
+	Message     string `json:"message"`
+	Retryable   bool   `json:"retryable"`
+	Details     any    `json:"details,omitempty"`
+	OperationID string `json:"operation_id,omitempty"`
+}
+
+func (e *Error) Error() string        { return e.Message }
+func Fail(code, message string) error { return &Error{Code: code, Message: message} }
+
+type Budget struct {
+	Limit    int `json:"limit"`
+	Consumed int `json:"consumed"`
+}
+type Stop struct {
+	Category     string        `json:"category"`
+	Message      string        `json:"message"`
+	JobID        string        `json:"job_id,omitempty"`
+	Budget       string        `json:"budget,omitempty"`
+	ConnectionID string        `json:"connection_id,omitempty"`
+	ReviewSource *ReviewSource `json:"review_source,omitempty"`
+}
+type ReviewSource struct {
+	Stage string     `json:"stage"`
+	Round int        `json:"round"`
+	Mode  ReviewMode `json:"mode"`
+}
+type Artifact struct {
+	ID    string `json:"id"`
+	RunID string `json:"run_id"`
+	JobID string `json:"job_id,omitempty"`
+	Kind  string `json:"kind"`
+	Path  string `json:"path"`
+	Hash  string `json:"sha256"`
+	Size  int64  `json:"size"`
+}
+type Gate struct {
+	Kind       string   `json:"kind"`
+	Target     string   `json:"target"`
+	SHA        string   `json:"sha"`
+	Artifacts  []string `json:"artifact_ids"`
+	ObservedAt string   `json:"observed_at"`
+}
+type Finding struct {
+	ID           string `json:"id,omitempty"`
+	Reviewer     string `json:"reviewer,omitempty"`
+	Title        string `json:"title"`
+	Severity     string `json:"severity"`
+	Location     string `json:"location"`
+	Scenario     string `json:"scenario"`
+	Impact       string `json:"impact"`
+	Evidence     string `json:"evidence"`
+	SuggestedFix string `json:"suggested_fix"`
+	Origin       string `json:"origin"`
+	ScopeReason  string `json:"scope_reason"`
+}
+type Decision struct {
+	FindingID string `json:"finding_id"`
+	Verdict   string `json:"verdict"`
+	Evidence  string `json:"evidence"`
+}
+type Job struct {
+	ID           string `json:"id"`
+	RunID        string `json:"run_id"`
+	Kind         string `json:"kind"`
+	Role         string `json:"role"`
+	Target       string `json:"target"`
+	Round        int    `json:"round"`
+	Status       string `json:"status"`
+	Attempts     int    `json:"attempts"`
+	AttemptLimit int    `json:"attempt_limit"`
+	AttemptID    string `json:"attempt_id"`
+	ArtifactID   string `json:"artifact_id,omitempty"`
+	Error        string `json:"error,omitempty"`
+	Reusable     bool   `json:"reusable"`
+	StartedAt    string `json:"started_at"`
+	FinishedAt   string `json:"finished_at,omitempty"`
+}
+type Publication struct {
+	OperationID       string            `json:"operation_id"`
+	UserID            int               `json:"user_id"`
+	MRIID             int               `json:"mr_iid"`
+	MRURL             string            `json:"mr_url"`
+	PipelineID        int               `json:"pipeline_id"`
+	PipelineSHA       string            `json:"pipeline_sha"`
+	TargetSHA         string            `json:"target_sha"`
+	Status            string            `json:"status"`
+	Ready             bool              `json:"ready"`
+	ObservedAt        string            `json:"observed_at"`
+	Jobs              map[string]string `json:"jobs"`
+	CandidateSHA      string            `json:"candidate_sha"`
+	ExpectedRemoteSHA string            `json:"expected_remote_sha"`
+}
+type ReviewMode string
+
+const (
+	ReviewStrict   ReviewMode = "strict"
+	ReviewStandard ReviewMode = "standard"
+)
+
+func (mode ReviewMode) Valid() bool {
+	return mode == ReviewStrict || mode == ReviewStandard
+}
+
+func (mode ReviewMode) Blocks(finding Finding, decision Decision) bool {
+	if finding.Origin == "preexisting_unrelated" {
+		return false
+	}
+	if mode == ReviewStrict {
+		return decision.Verdict == "confirmed" || decision.Verdict == "minor"
+	}
+	return decision.Verdict == "confirmed" && finding.Severity == "major"
+}
+
+type Run struct {
+	ID                    string            `json:"id"`
+	Key                   string            `json:"key"`
+	Repo                  string            `json:"repo"`
+	Branch                string            `json:"branch"`
+	BaseSHA               string            `json:"base_sha"`
+	CandidateSHA          string            `json:"candidate_sha"`
+	Task                  string            `json:"task_text"`
+	ReviewMode            ReviewMode        `json:"review_mode,omitempty"`
+	Profile               Profile           `json:"profile"`
+	Phase                 string            `json:"phase"`
+	Status                string            `json:"status"`
+	Revision              int64             `json:"revision"`
+	InputVersion          string            `json:"input_version"`
+	InputArtifacts        []string          `json:"input_artifacts"`
+	Budgets               map[string]Budget `json:"budgets"`
+	Gates                 map[string]Gate   `json:"gates"`
+	Stop                  *Stop             `json:"stop"`
+	AllowedActions        []string          `json:"allowed_actions"`
+	Plan                  string            `json:"plan"`
+	PlanVersion           string            `json:"plan_version"`
+	Feedback              string            `json:"feedback"`
+	Findings              []Finding         `json:"findings"`
+	Decisions             []Decision        `json:"decisions"`
+	CheckRetainedChanges  bool              `json:"check_retained_changes,omitempty"`
+	CheckFailure          string            `json:"check_failure,omitempty"`
+	LastReviewFingerprint string            `json:"last_review_fingerprint,omitempty"`
+	UnchangedReviews      int               `json:"unchanged_reviews"`
+	PlanRound             int               `json:"plan_round"`
+	CodeRound             int               `json:"code_round"`
+	CheckCycle            int               `json:"check_cycle"`
+	Publish               bool              `json:"publish"`
+	Publication           *Publication      `json:"publication"`
+	BatchID               string            `json:"batch_id,omitempty"`
+	Resources             []string          `json:"resources"`
+	Isolated              bool              `json:"isolated"`
+	CreatedAt             string            `json:"created_at"`
+	UpdatedAt             string            `json:"updated_at"`
+}
+
+func (r *Run) Actions() {
+	r.AllowedActions = []string{}
+	switch r.Status {
+	case "queued", "running":
+		r.AllowedActions = []string{"cancel"}
+	case "attention_required", "interrupted", "cancelled":
+		r.AllowedActions = []string{"resume", "answer", "cancel"}
+		if r.Stop != nil && r.Stop.Category == "budget_exhausted" {
+			r.AllowedActions = []string{"extend", "answer", "cancel"}
+		}
+		if r.Stop != nil && r.Stop.Category == "human_plan_approval" {
+			r.AllowedActions = []string{"approve_plan", "answer", "cancel"}
+		}
+		if r.Stop != nil && r.Stop.Category == "clarification_required" {
+			r.AllowedActions = []string{"answer", "cancel"}
+			if r.Phase == "implement" {
+				r.AllowedActions = append([]string{"check_changes"}, r.AllowedActions...)
+			}
+		}
+	case "verified_local":
+		r.AllowedActions = []string{"answer"}
+		if r.Profile.GitLab != nil {
+			r.AllowedActions = []string{"publish", "answer"}
+		}
+	case "delivered":
+		r.AllowedActions = []string{"refresh_remote"}
+	}
+	switch r.Status {
+	case "queued", "running", "attention_required", "interrupted":
+		switch r.Phase {
+		case "prepare", "plan", "plan_review", "implement", "checks", "code_review":
+			r.AllowedActions = append(r.AllowedActions, "set_review_mode")
+		}
+	}
+
+}
+
+type CreateRun struct {
+	OperationID string     `json:"operation_id"`
+	Key         string     `json:"key"`
+	Repo        string     `json:"repo"`
+	Base        string     `json:"base"`
+	Task        string     `json:"task_text"`
+	TaskSource  string     `json:"task_source_label"`
+	Profile     Profile    `json:"profile"`
+	Branch      string     `json:"branch,omitempty"`
+	Publish     bool       `json:"publish"`
+	ReviewMode  ReviewMode `json:"review_mode,omitempty"`
+}
+type BudgetExtension struct {
+	Budget string `json:"budget"`
+	Add    int    `json:"add"`
+	JobID  string `json:"job_id,omitempty"`
+}
+type Action struct {
+	OperationID      string `json:"operation_id"`
+	ExpectedRevision int64  `json:"expected_revision"`
+	Action           string `json:"action"`
+	Params           struct {
+		Reason      string            `json:"reason,omitempty"`
+		Text        string            `json:"text,omitempty"`
+		SourceLabel string            `json:"source_label,omitempty"`
+		Budget      string            `json:"budget,omitempty"`
+		Add         int               `json:"add,omitempty"`
+		JobID       string            `json:"job_id,omitempty"`
+		PlanVersion string            `json:"plan_version,omitempty"`
+		ReviewMode  ReviewMode        `json:"review_mode,omitempty"`
+		Extensions  []BudgetExtension `json:"extensions,omitempty"`
+	} `json:"params"`
+}
+type Receipt struct {
+	OperationID string  `json:"operation_id"`
+	Accepted    bool    `json:"accepted"`
+	RunID       string  `json:"run_id,omitempty"`
+	BatchID     string  `json:"batch_id,omitempty"`
+	Revision    int64   `json:"revision"`
+	Run         *Run    `json:"run,omitempty"`
+	Action      *Action `json:"action,omitempty"`
+}
+type Event struct {
+	SchemaVersion int             `json:"schema_version"`
+	Sequence      int64           `json:"sequence"`
+	Type          string          `json:"type"`
+	RunID         string          `json:"run_id,omitempty"`
+	BatchID       string          `json:"batch_id,omitempty"`
+	Revision      int64           `json:"revision"`
+	OccurredAt    string          `json:"occurred_at"`
+	Data          json.RawMessage `json:"data"`
+}
+type Snapshot struct {
+	Sequence int64   `json:"sequence"`
+	Runs     []Run   `json:"runs"`
+	Batches  []Batch `json:"batches"`
+}
+type Batch struct {
+	ID          string   `json:"id"`
+	Title       string   `json:"title"`
+	Revision    int64    `json:"revision"`
+	Paused      bool     `json:"paused"`
+	Parallelism int      `json:"parallelism"`
+	RunIDs      []string `json:"run_ids"`
+	CreatedAt   string   `json:"created_at"`
+}
+type BatchRequest struct {
+	OperationID    string `json:"operation_id"`
+	SchemaVersion  int    `json:"schema_version"`
+	Title          string `json:"title"`
+	Parallelism    int    `json:"parallelism"`
+	RepositoryMode string `json:"repository_mode"`
+	Tasks          []struct {
+		Key       string   `json:"key"`
+		Repo      string   `json:"repo"`
+		Base      string   `json:"base"`
+		Task      string   `json:"task"`
+		Profile   string   `json:"profile"`
+		Publish   bool     `json:"publish"`
+		Resources []string `json:"resources"`
+	} `json:"tasks"`
+}

@@ -1,0 +1,443 @@
+package control
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"reviewloop/internal/contract"
+	"reviewloop/internal/process"
+	runengine "reviewloop/internal/run"
+	"reviewloop/internal/store"
+	"reviewloop/internal/workspace"
+)
+
+type active struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	run    contract.Run
+}
+type Service struct {
+	Store   *store.Store
+	Engine  *runengine.Engine
+	mu      sync.Mutex
+	active  map[string]active
+	ctx     context.Context
+	cancel  context.CancelFunc
+	MaxRuns int
+}
+
+func New(ctx context.Context, s *store.Store) *Service {
+	ctx, cancel := context.WithCancel(ctx)
+	return &Service{Store: s, Engine: runengine.New(s), active: map[string]active{}, ctx: ctx, cancel: cancel, MaxRuns: 2}
+}
+func (s *Service) Prepare(ctx context.Context, input contract.CreateRun) (contract.Run, []contract.Artifact, error) {
+	var r contract.Run
+	if strings.TrimSpace(input.Task) == "" || len(input.Task) > 1<<20 || !utf8.ValidString(input.Task) || utf8.RuneCountInString(input.Key) > 80 || strings.TrimSpace(input.Key) == "" || strings.ContainsRune(input.Key, 0) {
+		return r, nil, contract.Fail("invalid_input", "требуются непустые key и UTF-8 task до 1 MiB")
+	}
+	if err := input.Profile.Validate(input.Publish); err != nil {
+		return r, nil, contract.Fail("invalid_input", err.Error())
+	}
+	if input.ReviewMode == "" {
+		input.ReviewMode = contract.ReviewStrict
+	}
+	if !input.ReviewMode.Valid() {
+		return r, nil, contract.Fail("invalid_input", "review_mode должен быть strict или standard")
+	}
+	repo, sha, err := workspace.Resolve(ctx, input.Repo, input.Base)
+	if err != nil {
+		return r, nil, contract.Fail("invalid_input", err.Error())
+	}
+	r = contract.Run{ID: contract.ID(), Key: input.Key, Repo: repo, BaseSHA: sha, CandidateSHA: sha, Task: input.Task, Profile: input.Profile, ReviewMode: input.ReviewMode, Phase: "prepare", Status: "queued", Publish: input.Publish, CreatedAt: contract.Now(), Gates: map[string]contract.Gate{}, Budgets: map[string]contract.Budget{}, Findings: []contract.Finding{}, Decisions: []contract.Decision{}, Resources: []string{}, InputArtifacts: []string{}}
+	r.Branch = input.Branch
+	if r.Branch == "" {
+		r.Branch = "reviewloop/" + r.ID
+	}
+	if _, err = workspace.Git(ctx, repo, "check-ref-format", "--branch", r.Branch); err != nil {
+		return r, nil, err
+	}
+	for name, limit := range map[string]int{"plan_rounds": r.Profile.Limits.PlanRounds, "code_rounds": r.Profile.Limits.CodeRounds, "check_cycles": r.Profile.Limits.CheckCycles} {
+		r.Budgets[name] = contract.Budget{Limit: limit}
+	}
+	rules, err := workspace.Rules(repo)
+	if err != nil {
+		return r, nil, err
+	}
+	profile, _ := json.Marshal(r.Profile)
+	inputs := []struct {
+		kind string
+		data []byte
+	}{{"task", []byte(r.Task)}, {"profile", profile}, {"rules", []byte(rules)}}
+	for _, file := range r.Profile.ContextFiles {
+		if !filepath.IsAbs(file) {
+			return r, nil, fmt.Errorf("context_files должен содержать абсолютные пути")
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return r, nil, err
+		}
+		if len(data) > 1<<20 {
+			return r, nil, fmt.Errorf("context file больше 1 MiB: %s", file)
+		}
+		inputs = append(inputs, struct {
+			kind string
+			data []byte
+		}{"context:" + file, data})
+	}
+	var artifacts []contract.Artifact
+	hashes := []string{sha}
+	for _, input := range inputs {
+		a, err := s.Store.File(r.ID, "", input.kind, input.data, nil)
+		if err != nil {
+			return r, nil, err
+		}
+		artifacts = append(artifacts, a)
+		hashes = append(hashes, a.Hash)
+		r.InputArtifacts = append(r.InputArtifacts, a.ID)
+	}
+	r.InputVersion = contract.Digest(hashes)
+	return r, artifacts, nil
+}
+func (s *Service) Create(ctx context.Context, input contract.CreateRun) (contract.Receipt, error) {
+	digest := contract.Digest(input)
+	old, err := s.Store.Receipt(ctx, input.OperationID, digest)
+	if err != nil {
+		return contract.Receipt{}, err
+	}
+	if old != nil {
+		return *old, nil
+	}
+	r, artifacts, err := s.Prepare(ctx, input)
+	if err != nil {
+		return contract.Receipt{}, err
+	}
+	result, err := s.Store.Create(ctx, r, input.OperationID, digest, artifacts)
+	if err != nil || result.RunID != r.ID {
+		_ = os.RemoveAll(s.Store.RunDir(r.ID))
+	}
+	return result, err
+}
+func (s *Service) Action(ctx context.Context, id string, a contract.Action) (contract.Receipt, error) {
+	result, err := s.Store.Apply(ctx, id, a, func(r *contract.Run, tx *sql.Tx) error {
+		if !slices.Contains(r.AllowedActions, a.Action) {
+			return contract.Fail("invalid_transition", "действие недоступно в текущем состоянии")
+		}
+		switch a.Action {
+		case "set_review_mode":
+			if !a.Params.ReviewMode.Valid() {
+				return contract.Fail("invalid_input", "review_mode должен быть strict или standard")
+			}
+			r.ReviewMode = a.Params.ReviewMode
+		case "cancel":
+			if strings.TrimSpace(a.Params.Reason) == "" {
+				return contract.Fail("invalid_input", "нужна причина отмены")
+			}
+			r.Status = "cancelled"
+			r.Stop = &contract.Stop{Category: "cancelled", Message: a.Params.Reason}
+		case "resume":
+			if strings.TrimSpace(a.Params.Reason) == "" {
+				return contract.Fail("invalid_input", "нужна причина продолжения")
+			}
+			if r.Stop != nil && r.Stop.ConnectionID != "" {
+				if err := s.Store.RestoreConnection(ctx, tx, r.Stop.ConnectionID); err != nil {
+					return err
+				}
+			}
+			if r.Stop != nil && r.Stop.Category == "environment_error" && r.CheckFailure != "" {
+				if strings.HasPrefix(r.CheckFailure, "CI ") {
+					r.Phase = "await_ci"
+				}
+				r.CheckFailure = ""
+			}
+			r.Status = "queued"
+			r.Stop = nil
+		case "check_changes":
+			if strings.TrimSpace(a.Params.Reason) == "" {
+				return contract.Fail("invalid_input", "нужна причина продолжения")
+			}
+			r.CheckRetainedChanges = true
+			r.Status = "queued"
+			r.Stop = nil
+		case "answer":
+			if strings.TrimSpace(a.Params.Text) == "" || !utf8.ValidString(a.Params.Text) {
+				return contract.Fail("invalid_input", "пустое уточнение")
+			}
+			r.Task += "\n\n## Уточнение\n" + a.Params.Text
+			artifact, err := s.Store.File(r.ID, "", "task", []byte(r.Task), nil)
+			if err != nil {
+				return err
+			}
+			if err = s.Store.RegisterTx(ctx, tx, artifact); err != nil {
+				return err
+			}
+			r.InputArtifacts[0] = artifact.ID
+			r.InputVersion = contract.Digest([]string{r.InputVersion, a.Params.Text})
+			r.Gates = map[string]contract.Gate{}
+			r.Phase = "plan"
+			r.PlanRound = 0
+			r.CodeRound = 0
+			r.CheckFailure = ""
+			r.CheckRetainedChanges = false
+			r.Status = "queued"
+			r.Stop = nil
+		case "approve_plan":
+			if a.Params.PlanVersion != r.PlanVersion {
+				return contract.Fail("evidence_stale", "версия плана изменилась")
+			}
+			if _, ok := r.Gates["plan"]; !ok {
+				return contract.Fail("evidence_stale", "план ещё не прошёл ревью")
+			}
+			r.Gates["human_plan"] = contract.Gate{Kind: "human_plan", Target: r.PlanVersion, ObservedAt: contract.Now()}
+			r.Status = "queued"
+			r.Stop = nil
+		case "extend":
+			if err := s.extendBudgets(ctx, tx, r, a); err != nil {
+				return err
+			}
+			r.Status = "queued"
+			r.Stop = nil
+		case "publish":
+			if err := r.Profile.Validate(true); err != nil {
+				return err
+			}
+			r.Publish = true
+			r.Status = "queued"
+			r.Phase = "publish"
+		case "refresh_remote":
+			r.Status = "queued"
+			r.Phase = "verify_delivery"
+		}
+		return nil
+	})
+	if err != nil {
+		return result, err
+	}
+	if a.Action == "cancel" || a.Action == "answer" {
+		s.mu.Lock()
+		current, ok := s.active[id]
+		if ok {
+			current.cancel()
+		}
+		s.mu.Unlock()
+		if ok {
+			select {
+			case <-current.done:
+			case <-ctx.Done():
+				return result, ctx.Err()
+			}
+		}
+	}
+	if a.Action == "resume" {
+		settleCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if err = process.Settle(settleCtx, filepath.Join(s.Store.RunDir(id), "execution")); err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
+func (s *Service) extendBudgets(ctx context.Context, tx *sql.Tx, r *contract.Run, a contract.Action) error {
+	extensions := a.Params.Extensions
+	bulk := extensions != nil
+	if bulk {
+		if a.Params.Budget != "" || a.Params.Add != 0 || a.Params.JobID != "" {
+			return contract.Fail("invalid_input", "используйте либо extensions, либо budget и add")
+		}
+	} else {
+		extensions = []contract.BudgetExtension{{Budget: a.Params.Budget, Add: a.Params.Add, JobID: a.Params.JobID}}
+	}
+	seen := map[[2]string]bool{}
+	for _, extension := range extensions {
+		if extension.Add < 1 || extension.Add > 1000 {
+			return contract.Fail("invalid_input", "прибавка должна быть от 1 до 1000")
+		}
+		key := [2]string{extension.Budget, extension.JobID}
+		if seen[key] {
+			return contract.Fail("invalid_input", "укажите каждый бюджет один раз")
+		}
+		seen[key] = true
+		if extension.Budget == "provider_attempts" {
+			if extension.JobID == "" {
+				return contract.Fail("invalid_input", "нужен job_id")
+			}
+			if err := s.Store.ExtendJob(ctx, tx, r.ID, extension.JobID, extension.Add); err != nil {
+				return err
+			}
+			continue
+		}
+		budget, ok := r.Budgets[extension.Budget]
+		if !ok || extension.JobID != "" {
+			return contract.Fail("invalid_input", "неверно указан бюджет запуска")
+		}
+		budget.Limit += extension.Add
+		r.Budgets[extension.Budget] = budget
+	}
+	if bulk && (r.Stop == nil || !seen[[2]string{r.Stop.Budget, r.Stop.JobID}]) {
+		return contract.Fail("invalid_input", "увеличьте лимит, который остановил запуск")
+	}
+	return nil
+}
+
+func (s *Service) CreateBatch(ctx context.Context, input contract.BatchRequest) (contract.Receipt, error) {
+	digest := contract.Digest(input)
+	old, err := s.Store.Receipt(ctx, input.OperationID, digest)
+	if err != nil {
+		return contract.Receipt{}, err
+	}
+	if old != nil {
+		return *old, nil
+	}
+	if input.SchemaVersion != 1 || input.Parallelism < 1 || input.Parallelism > 100 || len(input.Tasks) == 0 || (input.RepositoryMode != "serial" && input.RepositoryMode != "isolated") {
+		return contract.Receipt{}, contract.Fail("invalid_input", "неверный manifest batch")
+	}
+	b := contract.Batch{ID: contract.ID(), Title: input.Title, Revision: 1, Parallelism: input.Parallelism, RunIDs: []string{}, CreatedAt: contract.Now()}
+	seen := map[string]bool{}
+	runs := []contract.Run{}
+	artifacts := []contract.Artifact{}
+	for _, task := range input.Tasks {
+		if seen[task.Key] {
+			return contract.Receipt{}, contract.Fail("invalid_input", "повторный key batch")
+		}
+		seen[task.Key] = true
+		data, err := os.ReadFile(task.Profile)
+		if err != nil {
+			return contract.Receipt{}, err
+		}
+		var profile contract.Profile
+		if err = contract.Decode(data, &profile); err != nil {
+			return contract.Receipt{}, err
+		}
+		profileDir, pathErr := filepath.Abs(filepath.Dir(task.Profile))
+		if pathErr != nil {
+			return contract.Receipt{}, pathErr
+		}
+		for i, file := range profile.ContextFiles {
+			if !filepath.IsAbs(file) {
+				profile.ContextFiles[i] = filepath.Join(profileDir, file)
+			}
+		}
+		data, err = os.ReadFile(task.Task)
+		if err != nil {
+			return contract.Receipt{}, err
+		}
+		r, files, err := s.Prepare(ctx, contract.CreateRun{Key: task.Key, Repo: task.Repo, Base: task.Base, Task: string(data), Profile: profile, Publish: task.Publish})
+		if err != nil {
+			return contract.Receipt{}, err
+		}
+		r.BatchID = b.ID
+		r.Resources = task.Resources
+		r.Isolated = input.RepositoryMode == "isolated"
+		runs = append(runs, r)
+		artifacts = append(artifacts, files...)
+		b.RunIDs = append(b.RunIDs, r.ID)
+	}
+	result, err := s.Store.CreateBatch(ctx, b, runs, artifacts, input.OperationID, digest)
+	if err != nil || result.BatchID != b.ID {
+		for _, run := range runs {
+			_ = os.RemoveAll(s.Store.RunDir(run.ID))
+		}
+	}
+	return result, err
+}
+func (s *Service) Loop() {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			s.Shutdown()
+			return
+		case <-ticker.C:
+			s.schedule()
+		}
+	}
+}
+func (s *Service) schedule() {
+	snapshot, err := s.Store.Snapshot(s.ctx)
+	if err != nil {
+		return
+	}
+	batches := map[string]contract.Batch{}
+	for _, b := range snapshot.Batches {
+		batches[b.ID] = b
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(snapshot.Runs) - 1; i >= 0; i-- {
+		r := snapshot.Runs[i]
+		if r.Status != "queued" {
+			continue
+		}
+		if _, ok := s.active[r.ID]; ok {
+			continue
+		}
+		if len(s.active) >= s.MaxRuns {
+			return
+		}
+		if b, ok := batches[r.BatchID]; ok {
+			if b.Paused {
+				continue
+			}
+			count := 0
+			for _, a := range s.active {
+				if a.run.BatchID == b.ID {
+					count++
+				}
+			}
+			if count >= b.Parallelism {
+				continue
+			}
+		}
+		conflict := false
+		for _, a := range s.active {
+			if a.run.Repo == r.Repo && (!a.run.Isolated || !r.Isolated) {
+				conflict = true
+			}
+			if r.Profile.GitLab != nil && a.run.Profile.GitLab != nil && r.Profile.GitLab.BaseURL == a.run.Profile.GitLab.BaseURL && r.Profile.GitLab.ProjectID == a.run.Profile.GitLab.ProjectID && (!r.Isolated || !a.run.Isolated) {
+				conflict = true
+			}
+			for _, resource := range r.Resources {
+				if slices.Contains(a.run.Resources, resource) {
+					conflict = true
+				}
+			}
+		}
+		if conflict {
+			continue
+		}
+		ctx, cancel := context.WithCancel(s.ctx)
+		state := active{cancel: cancel, done: make(chan struct{}), run: r}
+		s.active[r.ID] = state
+		go func() {
+			defer close(state.done)
+			defer cancel()
+			s.Engine.Execute(ctx, r.ID)
+			s.mu.Lock()
+			delete(s.active, r.ID)
+			s.mu.Unlock()
+		}()
+	}
+}
+func (s *Service) Shutdown() {
+	s.cancel()
+	s.mu.Lock()
+	actors := []active{}
+	for _, a := range s.active {
+		a.cancel()
+		actors = append(actors, a)
+	}
+	s.mu.Unlock()
+	for _, a := range actors {
+		<-a.done
+	}
+}
