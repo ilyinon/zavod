@@ -68,3 +68,22 @@ func checkClaim(ctx context.Context, q queryRow, c Claim) error {
 	return nil
 }
 func (s *Store) CheckClaim(ctx context.Context, c Claim) error { return checkClaim(ctx, s.DB, c) }
+
+// Intake failures defer only this issue and route. They consume no claim
+// or daily quota. Persist reason codes only, never remote error bodies.
+func (s *Store) IntakeDeferred(ctx context.Context, route, id string) (bool, error) {
+	var deferred bool
+	err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM intake_failures WHERE route=? AND issue_id=? AND retry_at>unixepoch())`, route, id).Scan(&deferred)
+	return deferred, err
+}
+
+func (s *Store) DeferIntake(ctx context.Context, route, id, reason string, seconds int) error {
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO intake_failures(route,issue_id,reason,retry_at) VALUES(?,?,?,unixepoch()+?)
+    ON CONFLICT(route,issue_id) DO UPDATE SET reason=excluded.reason,retry_at=excluded.retry_at`, route, id, reason, seconds)
+	return err
+}
+
+func (s *Store) ClearIntakeFailure(ctx context.Context, route, id string) error {
+	_, err := s.DB.ExecContext(ctx, "DELETE FROM intake_failures WHERE route=? AND issue_id=?", route, id)
+	return err
+}

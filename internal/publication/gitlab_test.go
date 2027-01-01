@@ -28,7 +28,7 @@ func fixtureClient(t *testing.T, failed bool) (*Client, contract.Run, *store.Sto
 	candidate := strings.Repeat("1", 40)
 	target := strings.Repeat("2", 40)
 	g := &contract.GitLab{BaseURL: "https://gitlab.audit", ProjectID: 42, AuthEnv: "AUDIT_GITLAB_TOKEN", TargetBranch: "main", RequiredJobs: []string{"unit"}, PipelineKind: "branch", TargetPolicy: "require_same_target"}
-	r := contract.Run{ID: contract.ID(), Branch: "reviewloop/audit", CandidateSHA: candidate, Status: "running", Profile: contract.Profile{GitLab: g}, Publication: &contract.Publication{UserID: 7, MRIID: 11, TargetSHA: target}}
+	r := contract.Run{ID: contract.ID(), Branch: "reviewloop/audit", CandidateSHA: candidate, Status: "running", Profile: contract.Profile{GitLab: g}, Publication: &contract.Publication{UserID: 7, MRIID: 11, CandidateSHA: candidate, TargetSHA: target}}
 	r.Profile.Execution.SecretEnv = map[string]string{"SECRET": "AUDIT_EXEC_SECRET"}
 	if _, err = db.Create(context.Background(), r, contract.ID(), "audit", nil); err != nil {
 		t.Fatal(err)
@@ -36,6 +36,7 @@ func fixtureClient(t *testing.T, failed bool) (*Client, contract.Run, *store.Sto
 	client := New(db)
 	put := false
 	draft := true
+	title := "Draft: audit"
 	client.HTTP.Transport = fixtureTransport(func(request *http.Request) (*http.Response, error) {
 		path := request.URL.Path
 		var value any
@@ -48,9 +49,14 @@ func fixtureClient(t *testing.T, failed bool) (*Client, contract.Run, *store.Sto
 		case strings.HasSuffix(path, "/merge_requests/11"):
 			if request.Method == "PUT" {
 				put = true
-				draft = false
+				var input struct{ Title string }
+				if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
+					return nil, err
+				}
+				title = input.Title
+				draft = strings.HasPrefix(title, "Draft:")
 			}
-			value = map[string]any{"iid": 11, "source_project_id": 42, "target_project_id": 42, "project_id": 42, "source_branch": r.Branch, "target_branch": "main", "state": "opened", "sha": candidate, "web_url": "https://gitlab.audit/project/-/merge_requests/11", "author": map[string]int{"id": 7}, "draft": draft, "title": "Draft: audit", "detailed_merge_status": map[bool]string{true: "draft_status", false: "mergeable"}[draft]}
+			value = map[string]any{"iid": 11, "source_project_id": 42, "target_project_id": 42, "project_id": 42, "source_branch": r.Branch, "target_branch": "main", "state": "opened", "sha": candidate, "web_url": "https://gitlab.audit/project/-/merge_requests/11", "author": map[string]int{"id": 7}, "draft": draft, "title": title, "detailed_merge_status": map[bool]string{true: "draft_status", false: "mergeable"}[draft]}
 		case strings.Contains(path, "/repository/branches/"):
 			sha := candidate
 			if strings.HasSuffix(path, "/main") {

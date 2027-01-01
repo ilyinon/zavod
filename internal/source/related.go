@@ -35,10 +35,11 @@ func (c Client) related(ctx context.Context, s contract.Sources, key string, fie
 	}
 	primary, _, _ := strings.Cut(key, "-")
 	refs := map[string]relation{}
+	var denied string
 	add := func(ref issueRef, name string) {
 		other := ref.Key
 		project, _, _ := strings.Cut(other, "-")
-		if other == key || other == "" || project != primary && !slices.Contains(s.RelatedProjects, project) {
+		if other == key || other == "" {
 			return
 		}
 		rel := refs[other]
@@ -54,6 +55,12 @@ func (c Client) related(ctx context.Context, s contract.Sources, key string, fie
 				rel.blocker = true
 			}
 		}
+		if project != primary && !slices.Contains(s.RelatedProjects, project) {
+			if rel.blocker {
+				denied = other
+			}
+			return
+		}
 		refs[other] = rel
 	}
 	add(links.Parent, "parent")
@@ -63,6 +70,9 @@ func (c Client) related(ctx context.Context, s contract.Sources, key string, fie
 	for _, l := range links.IssueLinks {
 		add(l.InwardIssue, l.Type.Inward)
 		add(l.OutwardIssue, l.Type.Outward)
+	}
+	if denied != "" {
+		return nil, contract.Fail("dependency_unverified", "Jira blocker outside allowed projects: "+denied)
 	}
 	cap := s.MaxRelated
 	if cap == 0 {

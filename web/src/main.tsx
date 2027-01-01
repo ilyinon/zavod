@@ -1250,6 +1250,13 @@ function Publication({ run }: { run: Run }) {
   return (
     <>
       <h3>Готовность к доставке</h3>
+      {run.review_notes?.some(n => n.pending) && (
+        <details open={run.stop?.category === "clarification_required"}>
+          <summary>Замечания MR в работе</summary>
+          {run.review_notes.filter(n => n.pending).map(n =>
+            <p key={n.note_id}><code>#{n.note_id} · {n.head_sha.slice(0, 8)}</code> {n.text}</p>)}
+        </details>
+      )}
       {run.review_notes?.some(n => n.suggestion) && (
         <details>
           <summary>Замечания MR для ручного рассмотрения</summary>

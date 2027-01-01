@@ -18,14 +18,22 @@ type JiraEvent struct {
 }
 
 func enqueueJira(ctx context.Context, tx *sql.Tx, r contract.Run) error {
-	if r.JiraRoute == "" || !r.Publish || len(r.Documents) == 0 {
+	if r.Status == "cancelled" || r.JiraRoute == "" || !r.Publish || len(r.Documents) == 0 {
 		return nil
 	}
 	add := func(kind, ref string) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO jira_outbox(run_id,kind,ref) VALUES(?,?,?) ON CONFLICT(run_id,kind,ref)
  DO UPDATE SET state='pending',detail='',next_at=0
- WHERE excluded.kind IN ('review','done') AND state='skipped' AND detail='superseded'`, r.ID, kind, ref)
+ WHERE state='skipped' AND detail='superseded'`, r.ID, kind, ref)
 		return err
+	}
+	// A cancelled run may resume past implementation. Revive an existing
+	// progress intent without synthesizing a new one or resetting posted.
+	if r.Status == "queued" || r.Status == "running" {
+		if _, err := tx.ExecContext(ctx, `UPDATE jira_outbox SET state='pending',detail='',next_at=0
+            WHERE run_id=? AND kind='progress' AND state='skipped' AND detail='superseded'`, r.ID); err != nil {
+			return err
+		}
 	}
 	if r.Status == "running" && r.Phase == "implement" && (!r.Profile.HumanValidatePlan || r.Gates["human_plan"].Target == r.PlanVersion) && (!r.Bugfix || r.RegressionProof != "") {
 		if err := add("progress", "start"); err != nil {
@@ -73,6 +81,16 @@ func (s *Store) PostingJira(ctx context.Context, e JiraEvent, posted bool) error
 	}
 	return nil
 }
+
+// Resume can win the race with a worker holding a pre-cancel lease.
+// In that case release the lease and let the worker re-evaluate the event.
+func (s *Store) CancelJiraLease(ctx context.Context, e JiraEvent) error {
+	_, err := s.DB.ExecContext(ctx, `UPDATE jira_outbox SET next_at=0,detail='superseded',
+    state=CASE WHEN (SELECT json_extract(CAST(data AS TEXT),'$.status') FROM runs WHERE id=run_id)='cancelled'
+    THEN 'skipped' ELSE 'pending' END WHERE id=? AND state='pending'`, e.ID)
+	return err
+}
+
 func (s *Store) FinishJira(ctx context.Context, e JiraEvent, state, detail string, delay time.Duration) error {
 	_, err := s.DB.ExecContext(ctx, `UPDATE jira_outbox SET state=?,detail=?,attempts=?,next_at=? WHERE id=?`, state, detail, e.Attempts, time.Now().Add(delay).Unix(), e.ID)
 	return err

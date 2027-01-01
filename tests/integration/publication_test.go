@@ -22,7 +22,7 @@ import (
 )
 
 func TestAC05GitLabReadbackAfterLostMRResponse(t *testing.T) {
-	for _, tc := range []string{"missing_job", "closed", "deleted", "stale_list", "open"} {
+	for _, tc := range []string{"missing_job", "closed", "deleted", "stale_list", "open", "stale_source", "stale_before", "noop", "draft_rejected"} {
 		t.Run(tc, func(t *testing.T) { testRepublish(t, tc) })
 	}
 }
@@ -52,6 +52,15 @@ func testRepublish(t *testing.T, tc string) {
 	created := 0
 	missingJob := false
 	repairing := false
+	exposed := false
+	changed := false
+	graphReads := 0
+	readyWrites := 0
+	requestText := "fixture_postreview"
+	if tc == "noop" {
+		requestText = "add missing.txt"
+	}
+	pipelineID := 25
 	var origin string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/git/") {
@@ -66,6 +75,7 @@ func testRepublish(t *testing.T, tc string) {
 			t.Error("GitLab credential scope")
 		}
 		path := strings.TrimPrefix(r.URL.Path, "/api/v4")
+		pipelinePath := "/projects/42/pipelines/" + strconv.Itoa(pipelineID)
 		switch {
 		case path == "/user":
 			_ = json.NewEncoder(w).Encode(map[string]int{"id": 7})
@@ -117,9 +127,17 @@ func testRepublish(t *testing.T, tc string) {
 				Title string `json:"title"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&input)
+			if repairing && tc == "draft_rejected" {
+				_ = json.NewEncoder(w).Encode(mr)
+				return
+			}
 			mr.Title = input.Title
-			mr.Draft = false
-			mr.MergeStatus = "mergeable"
+			mr.Draft = strings.HasPrefix(input.Title, "Draft:")
+			mr.MergeStatus = "draft_status"
+			if !mr.Draft {
+				readyWrites++
+				mr.MergeStatus = "mergeable"
+			}
 			_ = json.NewEncoder(w).Encode(mr)
 		case path == "/projects/42/merge_requests/11":
 			if repairing && tc == "stale_list" {
@@ -130,23 +148,43 @@ func testRepublish(t *testing.T, tc string) {
 				if e != nil {
 					t.Error(e)
 				}
+				if mr.SHA != sha {
+					exposed = !mr.Draft
+					pipelineID = 26
+				}
 				mr.SHA = sha
 			}
 			_ = json.NewEncoder(w).Encode(mr)
 		case path == "/projects/42/merge_requests/11/discussions":
-			repairing = true
-			_ = json.NewEncoder(w).Encode([]any{map[string]any{"id": "abc", "notes": []any{map[string]any{"id": 1, "author": map[string]int{"id": 17}, "body": "/zavod fix " + mr.SHA + " fixture_postreview"}}}})
+			if !repairing {
+				requestText = "/zavod fix " + mr.SHA + " " + requestText
+				repairing = true
+			}
+			_ = json.NewEncoder(w).Encode([]any{map[string]any{"id": "abc", "notes": []any{map[string]any{"id": 1, "author": map[string]int{"id": 17}, "body": requestText}}}})
 		case path == "/projects/42/merge_requests/11/pipelines":
-			_ = json.NewEncoder(w).Encode([]publication.Pipeline{{ID: 25, SHA: mr.SHA, Ref: mr.Source, Status: "success", Source: "push"}})
-		case path == "/projects/42/pipelines/25":
-			_ = json.NewEncoder(w).Encode(publication.Pipeline{ID: 25, SHA: mr.SHA, Ref: mr.Source, Status: "success", Source: "push"})
-		case path == "/projects/42/pipelines/25/jobs":
-			jobs := []map[string]any{{"id": 1, "name": "unit", "status": "success", "pipeline": map[string]int{"id": 25}}}
+			_ = json.NewEncoder(w).Encode([]publication.Pipeline{{ID: pipelineID, SHA: mr.SHA, Ref: mr.Source, Status: "success", Source: "push"}})
+		case path == pipelinePath:
+			_ = json.NewEncoder(w).Encode(publication.Pipeline{ID: pipelineID, SHA: mr.SHA, Ref: mr.Source, Status: "success", Source: "push"})
+		case path == pipelinePath+"/jobs":
+			jobs := []map[string]any{{"id": 1, "name": "unit", "status": "success", "pipeline": map[string]int{"id": pipelineID}}}
 			if !missingJob {
-				jobs = append(jobs, map[string]any{"id": 2, "name": "lint", "status": "success", "pipeline": map[string]int{"id": 25}})
+				jobs = append(jobs, map[string]any{"id": 2, "name": "lint", "status": "success", "pipeline": map[string]int{"id": pipelineID}})
 			}
 			_ = json.NewEncoder(w).Encode(jobs)
-		case path == "/projects/42/pipelines/25/bridges":
+		case path == pipelinePath+"/bridges":
+			graphReads++
+			if (tc == "stale_source" && !mr.Draft || tc == "stale_before" && graphReads == 2) && !changed {
+				// Simulate a concurrent contributor appending a commit during final CI graph read.
+				head, e := workspace.Git(ctx, remote, "-c", "user.name=test", "-c", "user.email=test@localhost", "commit-tree", "refs/heads/main^{tree}", "-p", mr.SHA, "-m", "follow-up")
+				if e != nil {
+					t.Error(e)
+				}
+				if _, e = workspace.Git(ctx, remote, "update-ref", "refs/heads/"+mr.Source, head, mr.SHA); e != nil {
+					t.Error(e)
+				}
+				mr.SHA = head
+				changed = true
+			}
 			fmt.Fprint(w, `[]`)
 		default:
 			w.WriteHeader(404)
@@ -184,6 +222,18 @@ func testRepublish(t *testing.T, tc string) {
 	if _, err = svc.Action(ctx, local.ID, a); err != nil {
 		t.Fatal(err)
 	}
+	if tc == "stale_before" || tc == "stale_source" {
+		halted := waitRun(t, ctx, s, local.ID, "attention_required")
+		mu.Lock()
+		defer mu.Unlock()
+		if tc == "stale_before" && readyWrites != 0 || tc == "stale_source" && readyWrites != 1 {
+			t.Fatalf("unexpected ready transitions: %d", readyWrites)
+		}
+		if !changed || !mr.Draft || halted.CandidateSHA == mr.SHA || halted.Stop == nil || halted.Stop.Category != "evidence_stale" || halted.Publication.Ready {
+			t.Fatalf("status=%s candidate=%s actual=%s draft=%t reason=%+v", halted.Status, halted.CandidateSHA, mr.SHA, mr.Draft, halted.Stop)
+		}
+		return
+	}
 	delivered := waitRun(t, ctx, s, local.ID, "delivered")
 	mu.Lock()
 	count := created
@@ -216,6 +266,12 @@ func testRepublish(t *testing.T, tc string) {
 		want = "delivered"
 	}
 	after := waitRun(t, ctx, s, local.ID, want)
+	if tc == "noop" {
+		if after.CandidateSHA != delivered.CandidateSHA || after.Stop == nil || after.Stop.Category != "clarification_required" || after.Publication.Ready || len(after.Notes) != 1 || !after.Notes[0].Pending {
+			t.Fatalf("unchanged repair lost: %+v %+v", after.Stop, after.Notes)
+		}
+		return
+	}
 	if after.CandidateSHA == delivered.CandidateSHA {
 		t.Fatal("expected new candidate")
 	}
@@ -225,11 +281,20 @@ func testRepublish(t *testing.T, tc string) {
 		if e == nil || after.Stop.Category != "evidence_stale" {
 			t.Fatalf("deleted branch recreated: %s stop=%+v", sha, after.Stop)
 		}
+	case "draft_rejected":
+		if e != nil || sha != delivered.CandidateSHA || after.Stop == nil || after.Stop.Category != "evidence_stale" {
+			t.Fatalf("push without confirmed draft: %s %v %+v", sha, e, after.Stop)
+		}
 	case "stale_list":
 		if e != nil || sha != delivered.CandidateSHA {
 			t.Fatal("updated closed MR", sha, e)
 		}
 	case "open":
+		mu.Lock()
+		defer mu.Unlock()
+		if exposed || after.Publication.PipelineID != 26 || len(after.Notes) != 1 || after.Notes[0].Pending {
+			t.Fatalf("unverified repair: exposed=%v notes=%+v", exposed, after.Notes)
+		}
 		if e != nil || sha != after.CandidateSHA || !after.Publication.Ready {
 			t.Fatal("repair not delivered", sha, e)
 		}

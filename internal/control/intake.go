@@ -96,6 +96,7 @@ func (s *Service) pollIntake() {
 }
 func (s *Service) scan(ctx context.Context, p IntakeProject) error {
 	ep := p.Profile.Sources.Jira
+	route := contract.Digest([]any{p.JQL, p.Repo, p.Base, p.Profile, s.Writers, s.Intake.AutoPublish})
 	return (source.Client{Endpoint: ep}).Search(ctx, p.JQL, func(hit source.IssueHit) error {
 		if s.paused() {
 			return store.ErrCapacity
@@ -107,21 +108,39 @@ func (s *Service) scan(ctx context.Context, p IntakeProject) error {
 			}
 			return err
 		}
+		deferred, err := s.Store.IntakeDeferred(ctx, route, hit.ID)
+		if err != nil || deferred {
+			return err
+		}
+		skip := func(reason string) error {
+			log.Printf("Jira %s deferred for %ds (%s)", hit.Key, s.Intake.Poll, reason)
+			return s.Store.DeferIntake(ctx, route, hit.ID, reason, s.Intake.Poll)
+		}
 		docs, err := source.Load(ctx, *p.Profile.Sources, hit.Key)
 		if err != nil {
 			var throttle *source.Throttled
 			if errors.As(err, &throttle) || ctx.Err() != nil {
 				return err
 			}
-			log.Printf("Jira %s skipped during context import (%T)", hit.Key, err)
-			return nil
+			var failure *contract.Error
+			if errors.As(err, &failure) {
+				return skip(failure.Code)
+			}
+			return skip("context_import")
 		}
-		if docs[0].ID != hit.ID {
-			return fmt.Errorf("JQL result changed identity")
+		if len(docs) == 0 || docs[0].ID != hit.ID {
+			return skip("identity_changed")
 		}
 		in := contract.CreateRun{OperationID: contract.ID(), Key: hit.Key, Repo: p.Repo, Base: p.Base, Task: docs[0].Body, TaskSource: docs[0].URL, Documents: docs, Profile: p.Profile, Publish: s.Intake.AutoPublish}
 		r, artifacts, err := s.Prepare(ctx, in)
 		if err != nil {
+			if r.ID != "" {
+				_ = os.RemoveAll(s.Store.RunDir(r.ID))
+			}
+			var invalid *contract.Error
+			if ctx.Err() == nil && r.ID != "" && errors.As(err, &invalid) && invalid.Code == "invalid_input" {
+				return skip(invalid.Code)
+			}
 			return err
 		}
 		var receipt contract.Receipt
@@ -133,8 +152,8 @@ func (s *Service) scan(ctx context.Context, p IntakeProject) error {
 		if err != nil || receipt.RunID != r.ID {
 			_ = os.RemoveAll(s.Store.RunDir(r.ID))
 		}
-		if errors.Is(err, store.ErrClaimed) {
-			return nil
+		if err == nil || errors.Is(err, store.ErrClaimed) {
+			return s.Store.ClearIntakeFailure(ctx, route, hit.ID)
 		}
 		return err
 	})

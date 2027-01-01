@@ -207,25 +207,13 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 	if !newPublication && remote != p.CandidateSHA && !(p.Status == "intent" && remote == p.ExpectedRemoteSHA) {
 		return contract.Fail("evidence_stale", "remote source branch changed or disappeared")
 	}
-	if p.MRIID != 0 {
-		if len(existing) != 1 || remote == "" {
-			return contract.Fail("evidence_stale", "published MR is no longer open or its branch disappeared")
-		}
-		if remote != r.CandidateSHA {
-			prior := r
-			prior.CandidateSHA = remote
-			mr, err := c.readMR(ctx, prior, p)
-			if err != nil {
-				return err
-			}
-			if p.MRURL != "" && mr.URL != p.MRURL {
-				return contract.Fail("evidence_stale", "published MR URL changed")
-			}
-		}
+	if p.MRIID != 0 && (len(existing) != 1 || remote == "") {
+		return contract.Fail("evidence_stale", "published MR is no longer open or its branch disappeared")
 	}
 	if p.CandidateSHA != r.CandidateSHA {
 		p.OperationID = contract.ID()
 		p.ExpectedRemoteSHA = remote
+		p.DeliveredAt = ""
 		p.CandidateSHA = r.CandidateSHA
 	}
 	p.Ready = false
@@ -235,6 +223,13 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 		return err
 	}
 	if remote != r.CandidateSHA {
+		if p.MRIID != 0 {
+			prior := r
+			prior.CandidateSHA = remote
+			if err = c.ensureDraft(ctx, prior, p); err != nil {
+				return err
+			}
+		}
 		env, err := gitEnvironment(c.Store.RunDir(r.ID), g)
 		if err != nil {
 			return err
@@ -276,17 +271,121 @@ func (c *Client) save(ctx context.Context, id string, p *contract.Publication) e
 		return nil
 	})
 }
-func (c *Client) readMR(ctx context.Context, r contract.Run, p *contract.Publication) (MR, error) {
+func (c *Client) ownedMR(ctx context.Context, r contract.Run, p *contract.Publication) (MR, error) {
 	var mr MR
 	g := r.Profile.GitLab
 	err := c.request(ctx, g, "GET", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID)+"?with_merge_status_recheck=true", nil, &mr)
 	if err != nil {
 		return mr, err
 	}
-	if mr.ProjectID != g.ProjectID || mr.SourceProjectID != g.ProjectID || mr.TargetProjectID != g.ProjectID || mr.IID < 1 || mr.Author.ID < 1 || mr.IID != p.MRIID || mr.Author.ID != p.UserID || mr.Source != r.Branch || mr.Target != g.TargetBranch || mr.State != "opened" || mr.SHA != r.CandidateSHA || !sameOrigin(mr.URL, g.BaseURL) {
-		return mr, fmt.Errorf("MR identity, владелец или SHA не совпадает")
+	if mr.ProjectID != g.ProjectID || mr.SourceProjectID != g.ProjectID || mr.TargetProjectID != g.ProjectID || mr.IID < 1 || mr.Author.ID < 1 || mr.IID != p.MRIID || mr.Author.ID != p.UserID || mr.Source != r.Branch || mr.Target != g.TargetBranch || mr.State != "opened" || (p.MRURL != "" && mr.URL != p.MRURL) || !sameOrigin(mr.URL, g.BaseURL) {
+		return mr, contract.Fail("evidence_stale", "MR identity or owner changed")
 	}
 	return mr, nil
+}
+
+func (c *Client) readMR(ctx context.Context, r contract.Run, p *contract.Publication) (MR, error) {
+	mr, err := c.ownedMR(ctx, r, p)
+	if err == nil && mr.SHA != r.CandidateSHA {
+		return mr, contract.Fail("evidence_stale", "MR head changed")
+	}
+	return mr, err
+}
+
+func (c *Client) ensureDraft(ctx context.Context, r contract.Run, p *contract.Publication) error {
+	mr, err := c.readMR(ctx, r, p)
+	if err != nil || mr.Draft {
+		return err
+	}
+	if strings.TrimSpace(mr.Title) == "" {
+		return contract.Fail("evidence_stale", "Missing MR title")
+	}
+	g := r.Profile.GitLab
+	writeErr := c.request(ctx, g, "PUT", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), map[string]any{"title": "Draft: " + mr.Title}, nil)
+	mr, err = c.readMR(ctx, r, p)
+	if err != nil {
+		return err
+	}
+	if !mr.Draft {
+		if writeErr != nil {
+			return fmt.Errorf("Draft not confirmed: %w", writeErr)
+		}
+		return contract.Fail("evidence_stale", "GitLab did not confirm Draft")
+	}
+	return nil
+}
+
+// A title PUT has no SHA lease. Reconfirm ownership before compensating
+// even when the head moved or the response was lost.
+func (c *Client) restoreDraft(ctx context.Context, r contract.Run, cause error) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	mr, err := c.ownedMR(cleanup, r, r.Publication)
+	if err == nil && !mr.Draft {
+		r.CandidateSHA = mr.SHA
+		err = c.ensureDraft(cleanup, r, r.Publication)
+	}
+	if err != nil {
+		return fmt.Errorf("%w (Draft restoration unconfirmed: %v)", cause, err)
+	}
+	return cause
+}
+
+func (c *Client) checkTarget(ctx context.Context, g *contract.GitLab, expected string) error {
+	head, err := c.branch(ctx, g, g.TargetBranch)
+	if err != nil {
+		return err
+	}
+	if head == "" || head != expected {
+		return contract.Fail("evidence_stale", "Target changed during verification")
+	}
+	return nil
+}
+
+func (c *Client) recheckRefs(ctx context.Context, r contract.Run) (MR, error) {
+	g, p := r.Profile.GitLab, r.Publication
+	if err := c.checkTarget(ctx, g, p.TargetSHA); err != nil {
+		return MR{}, err
+	}
+	head, err := c.branch(ctx, g, r.Branch)
+	if err != nil {
+		return MR{}, err
+	}
+	if head != r.CandidateSHA || p.CandidateSHA != head {
+		return MR{}, contract.Fail("evidence_stale", "Source changed during verification")
+	}
+	return c.readMR(ctx, r, p)
+}
+
+// ConfirmDelivery runs after local evidence preparation, just before the
+// terminal store transaction. Never bless a different remote snapshot.
+func (c *Client) ConfirmDelivery(ctx context.Context, r contract.Run) error {
+	p := r.Publication
+	if p == nil || !p.Ready || p.CandidateSHA != r.CandidateSHA {
+		return contract.Fail("evidence_stale", "Missing verified publication")
+	}
+	var err error
+	if p.MRIID == 0 {
+		err = c.checkTarget(ctx, r.Profile.GitLab, r.CandidateSHA)
+	} else {
+		var mr MR
+		mr, err = c.recheckRefs(ctx, r)
+		if err == nil && (mr.Draft || !mergeAllowed(mr.MergeStatus)) {
+			err = contract.Fail("evidence_stale", "MR no longer ready")
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	p.Ready = false
+	p.StaleReason = err.Error()
+	if saveErr := c.save(ctx, r.ID, p); saveErr != nil {
+		return saveErr
+	}
+	if p.MRIID != 0 {
+		return c.restoreDraft(ctx, r, err)
+	}
+	return err
 }
 
 // Delivery can be followed by an external merge. Never infer that from a
@@ -324,13 +423,13 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 		return false, err
 	}
 	if sha != r.CandidateSHA {
-		return false, fmt.Errorf("source SHA изменился")
+		return false, contract.Fail("evidence_stale", "source SHA изменился")
 	}
 	target, err := c.branch(ctx, g, g.TargetBranch)
 	if err != nil {
 		return false, err
 	}
-	if target == "" || g.SyncTarget && target != r.BaseSHA || target != p.TargetSHA && g.TargetPolicy == "require_same_target" {
+	if target == "" || g.SyncTarget && target != r.BaseSHA || target != p.TargetSHA && (!canWrite || g.TargetPolicy == "require_same_target") {
 		p.StaleReason = "target изменился"
 		if !r.RefreshOnly {
 			if err = c.save(ctx, r.ID, p); err != nil {
@@ -414,6 +513,19 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 			return false, contract.Fail("ci_"+v.outcome, "GitLab CI: "+v.outcome)
 		}
 	}
+	if all && (ready || r.RefreshOnly) {
+		mr, err = c.recheckRefs(ctx, r)
+		if err != nil {
+			p.StaleReason = err.Error()
+			if !r.RefreshOnly {
+				if saveErr := c.save(ctx, r.ID, p); saveErr != nil {
+					return false, saveErr
+				}
+			}
+			return false, err
+		}
+		p.MergeStatus = mr.MergeStatus
+	}
 	if r.RefreshOnly {
 		p.Ready = all && !mr.Draft && mergeAllowed(mr.MergeStatus)
 		return p.Ready, nil
@@ -428,21 +540,18 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 			}
 			title := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(mr.Title, "Draft:"), "WIP:"))
 			if err = c.request(ctx, g, "PUT", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), map[string]any{"title": title}, nil); err != nil {
-				return false, err
+				return false, c.restoreDraft(ctx, r, err)
 			}
-			return c.observe(ctx, r, ready, false)
-		}
-		p.MergeStatus = mr.MergeStatus
-		if mergePending(mr.MergeStatus) {
-			return false, c.save(ctx, r.ID, p)
+			ok, err := c.observe(ctx, r, ready, false)
+			if err != nil {
+				return false, c.restoreDraft(ctx, r, err)
+			}
+			return ok, nil
 		}
 		if !mergeAllowed(mr.MergeStatus) {
 			return false, fmt.Errorf("MR merge status: %s", mr.MergeStatus)
 		}
 		p.Ready = true
-	}
-	if !all {
-		p.Ready = false
 	}
 	if err = c.save(ctx, r.ID, p); err != nil {
 		return false, err

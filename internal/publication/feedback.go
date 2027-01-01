@@ -92,7 +92,7 @@ func (c *Client) Feedback(ctx context.Context, r contract.Run) ([]contract.Note,
 		seen[key(n)] = true
 	}
 	policy := g.Feedback
-	deliveredAt, _ := time.Parse(time.RFC3339Nano, p.ObservedAt)
+	deliveredAt, _ := time.Parse(time.RFC3339Nano, r.DeliveryTime())
 	var latest time.Time
 	var notes []contract.Note
 	limit := feedbackBatchSize

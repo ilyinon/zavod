@@ -119,6 +119,11 @@ func (e *Engine) complete(ctx context.Context, r contract.Run, finish func(*cont
 	for i := range facts {
 		facts[i].Text = process.Redact(facts[i].Text, e.secrets(r))
 	}
+	if r.Publish {
+		if err := e.Publication.ConfirmDelivery(ctx, r); err != nil {
+			return err
+		}
+	}
 	return e.Store.Complete(ctx, r.ID, func(cur *contract.Run) error {
 		if cur.InputVersion != r.InputVersion || cur.CandidateSHA != r.CandidateSHA || cur.Status != "running" {
 			return context.Canceled

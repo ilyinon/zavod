@@ -33,10 +33,23 @@ func reviewPrompt(role, target string, plan bool) string {
 	}
 	return fmt.Sprintf("%s Target version %s.\nCategories %v.\n%s", stage, target, review.Categories[role], reviewEvidence)
 }
+func pendingNotes(r contract.Run) []contract.Note {
+	var pending []contract.Note
+	for _, n := range r.Notes {
+		if n.Pending {
+			pending = append(pending, n)
+		}
+	}
+	return pending
+}
+
 func reviewTarget(r contract.Run, plan bool) string {
 	parts := []string{r.InputVersion, r.PlanVersion, r.BaseSHA, r.CandidateSHA, contract.Digest(r.Profile.Models), "review-v6", r.Profile.Route, r.Route, judgePrompt}
 	if !plan {
 		parts = append(parts, r.Gates["checks"].Target)
+		if notes := pendingNotes(r); len(notes) > 0 {
+			parts = append(parts, contract.Digest(notes))
+		}
 	}
 	for _, role := range contract.Reviewers {
 		parts = append(parts, role, reviewPrompt(role, "", plan))

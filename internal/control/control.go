@@ -281,6 +281,7 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 					n.Suggestion = true
 					n.Category = "repair_limit"
 				}
+				n.Pending = !n.Suggestion
 				r.Notes = append(r.Notes, n)
 				if !n.Suggestion {
 					remaining -= len(n.Text)
@@ -405,6 +406,9 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 			r.Status = "queued"
 			r.CodeRound = 0
 			r.Phase = "code_review"
+			if r.Publication != nil && r.Gates["publication"].SHA == r.CandidateSHA {
+				r.Publication.DeliveredAt = r.DeliveryTime()
+			}
 			delete(r.Gates, "publication")
 			delete(r.Gates, "code")
 			if r.Publication != nil {

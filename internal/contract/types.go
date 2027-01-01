@@ -150,7 +150,25 @@ type JobEvidence struct {
 	Reason     string   `json:"failure_reason,omitempty"`
 	Optional   bool     `json:"allow_failure,omitempty"`
 }
+
+// DeliveryTime keeps the original cutoff across read-only observations.
+// Older runs only stored a publication gate or the last CI observation.
+func (r Run) DeliveryTime() string {
+	p := r.Publication
+	if p == nil {
+		return ""
+	}
+	if p.DeliveredAt != "" {
+		return p.DeliveredAt
+	}
+	if gate := r.Gates["publication"]; gate.SHA == p.CandidateSHA && gate.ObservedAt != "" {
+		return gate.ObservedAt
+	}
+	return p.ObservedAt
+}
+
 type Publication struct {
+	DeliveredAt       string                 `json:"delivered_at,omitempty"`
 	Evidence          map[string]JobEvidence `json:"job_evidence,omitempty"`
 	Outcome           string                 `json:"ci_outcome,omitempty"`
 	MergeStatus       string                 `json:"merge_status,omitempty"`
