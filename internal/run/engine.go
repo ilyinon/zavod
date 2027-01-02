@@ -533,15 +533,23 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 		// until readback so a retry cannot race an outstanding Ready.
 		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if err := e.update(persist, r, func(cur *contract.Run) error {
+		save := func(cur *contract.Run) error {
 			if len(late.Notes) > 0 {
 				publication.ApplyFeedback(cur, late.Notes)
 			}
 			cur.Status = "running"
 			cur.Publication.Ready = false
 			return nil
-		}); err != nil {
-			return err
+		}
+		// Retry a transient commit failure once. ApplyFeedback deduplicates
+		// committed versions, including after a lost transaction response.
+		if err := e.update(persist, r, save); err != nil {
+			if errors.Is(err, context.Canceled) || persist.Err() != nil {
+				return err
+			}
+			if retry := e.update(persist, r, save); retry != nil {
+				return errors.Join(err, retry)
+			}
 		}
 		if err := e.Publication.ReconcileDraft(ctx, r.ID); err != nil {
 			return err

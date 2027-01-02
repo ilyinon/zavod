@@ -90,7 +90,7 @@ func (c *Client) CheckFeedback(ctx context.Context, r contract.Run) error {
 		return err
 	}
 	if len(notes) >= feedbackBatchSize || slices.ContainsFunc(notes, func(n contract.Note) bool { return !n.Suggestion }) {
-		return &FeedbackChanged{RunID: r.ID, Notes: notes}
+		return c.holdFeedback(r, notes)
 	}
 	return nil
 }
@@ -110,6 +110,11 @@ func (c *Client) feedback(ctx context.Context, r contract.Run, mode feedbackRead
 	if mode == beforePush && !mr.Draft {
 		return nil, contract.Fail("evidence_stale", "MR left Draft before push")
 	}
+	if mode != pollNotes {
+		if err := c.replayFeedback(r); err != nil {
+			return nil, err
+		}
+	}
 	threads, err := c.backend(g).threads(ctx, g, p.MRIID)
 	if err != nil {
 		return nil, err
@@ -121,13 +126,7 @@ func (c *Client) feedback(ctx context.Context, r contract.Run, mode feedbackRead
 	if sha != r.CandidateSHA {
 		return nil, contract.Fail("evidence_stale", "source branch changed during feedback read")
 	}
-	seen := map[string]bool{}
-	key := func(n contract.Note) string {
-		return contract.Digest([]any{n.Project, n.MR, n.Discussion, n.ID, n.Hash})
-	}
-	for _, n := range r.Notes {
-		seen[key(n)] = true
-	}
+	seen := noteVersions(r.Notes)
 	policy := g.Feedback
 	deliveredAt, _ := time.Parse(time.RFC3339Nano, r.DeliveryTime())
 	var latest time.Time
@@ -176,7 +175,7 @@ func (c *Client) feedback(ctx context.Context, r contract.Run, mode feedbackRead
 				category, suggestion, text = "oversized", true, "Review this oversized comment in GitLab."
 			}
 			entry := contract.Note{Category: category, Suggestion: suggestion, Project: g.ProjectID, MR: p.MRIID, Discussion: d.ID, ID: n.ID, Author: n.Author.ID, Hash: contract.Hash([]byte(n.Body)), SHA: sha, Text: process.Redact(text, workspace.Secrets(r.Profile))}
-			if !seen[key(entry)] {
+			if !seen[noteVersion(entry)] {
 				// Apply the quiet period across the entire discussion set.
 				if !suggestion && updated.After(latest) {
 					latest = updated
@@ -197,7 +196,7 @@ func (c *Client) feedback(ctx context.Context, r contract.Run, mode feedbackRead
 					limit = 8 * feedbackBatchSize
 				}
 				notes = append(notes, entry)
-				seen[key(entry)] = true
+				seen[noteVersion(entry)] = true
 			}
 		}
 	}
@@ -256,7 +255,13 @@ func ApplyFeedback(r *contract.Run, notes []contract.Note) {
 		}
 	}
 	prior := len(actionable)
+	// A commit may have succeeded even if the caller lost its response.
+	seen := noteVersions(r.Notes)
 	for _, n := range notes {
+		if seen[noteVersion(n)] {
+			continue
+		}
+		seen[noteVersion(n)] = true
 		if !n.Suggestion && (len(n.Text) > remaining || limit > 0 && r.FeedbackRounds >= limit) {
 			n.Suggestion = true
 			n.Category = "repair_limit"

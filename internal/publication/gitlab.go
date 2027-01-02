@@ -275,7 +275,7 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 				return err
 			}
 			if len(notes) > 0 {
-				return &FeedbackChanged{RunID: r.ID, Notes: notes}
+				return c.holdFeedback(prior, notes)
 			}
 		}
 	}
@@ -452,6 +452,46 @@ func (c *Client) recheckRefs(ctx context.Context, r contract.Run) (MR, error) {
 	return c.readMR(ctx, r, p)
 }
 
+func (c *Client) checkReadyMR(ctx context.Context, r contract.Run) error {
+	mr, err := c.recheckRefs(ctx, r)
+	if err != nil {
+		return err
+	}
+	if mr.Draft || !mergeAllowed(mr.MergeStatus) {
+		return contract.Fail("evidence_stale", "MR no longer ready")
+	}
+	return nil
+}
+
+// CheckWorkspaceDelivery runs after every member's full verification.
+// Finish expensive job graph reads before comparing the latest pipelines
+// and refs. The coordinator retains all Ready intents until the group commits.
+func (c *Client) CheckWorkspaceDelivery(ctx context.Context, runs []contract.Run) error {
+	checks := []func(context.Context, contract.Run) error{
+		func(ctx context.Context, r contract.Run) error {
+			p, g := r.Publication, r.Profile.GitLab
+			if p == nil || !p.Ready || p.Outcome != "passed" || p.CandidateSHA != r.CandidateSHA || p.MRIID < 1 || g == nil || g.SkipCI {
+				return contract.Fail("evidence_stale", "Missing workspace delivery evidence")
+			}
+			return c.confirmJobs(ctx, g, p)
+		},
+		func(ctx context.Context, r contract.Run) error { return c.confirmCI(ctx, r, r.Publication, false) },
+		c.CheckFeedback,
+		c.checkReadyMR,
+	}
+	for _, check := range checks {
+		for _, r := range runs {
+			if r.Member.Merged {
+				continue
+			}
+			if err := check(ctx, r); err != nil {
+				return fmt.Errorf("%s: %w", r.Member.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
 // ConfirmDelivery runs after local evidence preparation, just before the
 // terminal store transaction. Never bless a different remote snapshot.
 func (c *Client) ConfirmDelivery(ctx context.Context, r contract.Run) error {
@@ -463,11 +503,7 @@ func (c *Client) ConfirmDelivery(ctx context.Context, r contract.Run) error {
 	if err == nil && p.MRIID == 0 {
 		err = c.checkTarget(ctx, r.Profile.Forge(), r.CandidateSHA)
 	} else if err == nil {
-		var mr MR
-		mr, err = c.recheckRefs(ctx, r)
-		if err == nil && (mr.Draft || !mergeAllowed(mr.MergeStatus)) {
-			err = contract.Fail("evidence_stale", "MR no longer ready")
-		}
+		err = c.checkReadyMR(ctx, r)
 	}
 	if err == nil && p.MRIID != 0 {
 		err = c.CheckFeedback(ctx, r)

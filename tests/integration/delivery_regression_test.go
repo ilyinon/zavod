@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"reviewloop/internal/contract"
 	"reviewloop/internal/control"
+	"reviewloop/internal/fault"
 	"reviewloop/internal/store"
 	"reviewloop/internal/workspace"
 )
@@ -442,4 +444,122 @@ func TestWorkspaceLateFeedbackSurvivesDraftFailure(t *testing.T) {
 		_, peers, err := s.Store.Workspace(ctx, id)
 		return err == nil && !peers[0].Publication.ReadyPending && servers[1].draft.Load()
 	})
+}
+
+// API is confirmed first. Change its remote state while the frontend's
+// verification is still in progress, without changing the local snapshot.
+func TestWorkspaceFinalReadback(t *testing.T) {
+	for _, tc := range []string{"target", "job"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
+			defer cancel()
+			servers := make([]workspaceRemote, 2)
+			web, api := &servers[0], &servers[1]
+			web.onFinalJobs = func() {
+				if !api.finalJobs.Load() {
+					return
+				}
+				if tc == "target" {
+					api.changedTarget.Store(true)
+				} else {
+					api.retriedJob.Store(true)
+				}
+			}
+			s, id := startGroup(t, ctx, feedbackGroup(t, servers))
+			var b contract.Batch
+			var runs []contract.Run
+			waitWorkspaceCondition(t, ctx, func() bool {
+				var err error
+				b, runs, err = s.Store.Workspace(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b.Paused || b.Workspace.Status == "delivered"
+			})
+			if !api.changedTarget.Load() && !api.retriedJob.Load() {
+				t.Fatal("peer did not change during verification", b.Workspace.Message)
+			}
+			if b.Workspace.Status != "attention_required" || !b.Paused {
+				t.Fatal("stale workspace", b.Workspace.Status)
+			}
+			for i, r := range runs {
+				if !servers[i].draft.Load() || servers[i].restores.Load() == 0 || r.Status == "delivered" || r.Publication.Ready || r.Publication.ReadyPending || r.Gates["publication"].SHA != "" {
+					t.Fatal("incomplete rollback", r.Member.Name, r.Status, r.Publication)
+				}
+			}
+		})
+	}
+}
+
+func TestLateFeedbackDatabaseFailure(t *testing.T) {
+	for _, tc := range []string{"before_commit", "lost_response", "restart", "journal_failure"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+			var remote workspaceRemote
+			remote.afterReady.Store(true)
+			s, id := singleDelivery(t, ctx, &remote, "", true)
+			failures := 0
+			edge := fault.Before
+			failPoint := "db.update"
+			if tc == "journal_failure" {
+				failPoint = "file.feedback"
+			}
+			if tc == "lost_response" {
+				edge = fault.After
+			}
+			s.Store.Fault = func(point string, e fault.Edge) error {
+				if point == failPoint && e == edge && remote.readNote.Load() && remote.restores.Load() == 0 && (failures == 0 || tc == "restart") {
+					failures++
+					return errors.New("feedback commit interrupted")
+				}
+				return nil
+			}
+			s.Engine.Execute(ctx, id)
+			r, err := s.Store.Get(ctx, id)
+			if err != nil || failures == 0 || !remote.draft.Load() || remote.pushes.Load() != 1 || r.Status == "delivered" {
+				t.Fatal("unsafe recovery", err, failures, r.Status, r.Stop)
+			}
+			if tc != "restart" && (len(r.Notes) != 1 || !r.Notes[0].Pending || r.FeedbackRounds != 1) {
+				t.Fatal("expected exactly one saved repair", r.Notes, r.FeedbackRounds)
+			}
+			s.Shutdown()
+			remote.comment.Store(false)
+			remote.afterReady.Store(false)
+			if tc == "restart" && (failures < 2 || len(r.Notes) != 0 || r.Status != "attention_required") {
+				t.Fatal("expected uncommitted batch", failures, r.Notes, r.Status)
+			}
+			dir := s.Store.Dir
+			if err = s.Store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := store.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			if err = reopened.Recover(ctx); err != nil {
+				t.Fatal(err)
+			}
+			svc := control.New(ctx, reopened)
+			defer svc.Shutdown()
+			if r.Status == "attention_required" {
+				groupAction(t, ctx, svc, r, "resume")
+			}
+			for range 3 {
+				svc.Engine.Execute(ctx, id)
+				cur, err := svc.Store.Get(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cur.Status != "queued" {
+					break
+				}
+			}
+			q, err := svc.Store.Get(ctx, id)
+			if err != nil || q.Status != "delivered" || len(q.Notes) != 1 || q.Notes[0].Pending || q.FeedbackRounds != 1 || q.CandidateSHA == r.CandidateSHA || remote.pushes.Load() != 2 || remote.draft.Load() {
+				t.Fatal("repair lost or replayed", err, q.Status, q.Stop, q.Notes, q.FeedbackRounds, remote.pushes.Load())
+			}
+		})
+	}
 }

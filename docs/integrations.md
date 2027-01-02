@@ -48,6 +48,8 @@ Suggestions are recorded in groups of 16. Before a repair changes the source SHA
 
 With reviewer IDs configured, the controller also reads current discussions before removing Draft and before committing delivery. A late repair request is saved before Draft restoration. It holds delivery and returns provisional Ready MRs to Draft. In a Workspace the affected component reenters implementation and the group repeats its joint checks.
 
+When a publication check finds new review requests, the controller stages the redacted batch in `runs/<run-id>/feedback-inbox.json` before updating SQLite. Keep the run directory with the database during backup and recovery. After a restart the next publication check replays only missing note versions for the same review and SHA. A damaged or mismatched batch blocks delivery.
+
 With reviewer IDs configured, each delivery schedules one final discussion read even when `watch_seconds` is zero. The request survives a restart, honors the quiet period and stops after three read failures. Only periodic polling or a manual check picks up comments arriving after that read.
 
 Before replacing an MR head, the controller confirms Draft and reads discussions again against the prior SHA. New actionable versions reopen implementation with the outstanding requests. A quiet period postpones the push. GitLab cannot atomically lock discussions with a Git push. A comment arriving after the final read can still require a new command against the updated SHA.

@@ -2,8 +2,10 @@ package publication
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -159,5 +161,46 @@ func TestFeedbackBatches(t *testing.T) {
 	rest, err := c.Feedback(context.Background(), r)
 	if err != nil || len(rest) != 113 || rest[0].ID != 17 || rest[112].Suggestion {
 		t.Fatal(len(rest), err)
+	}
+}
+
+func TestFeedbackInbox(t *testing.T) {
+	c, r, _, _ := fixtureClient(t, false)
+	r.Profile.GitLab.ReviewerIDs = []int{17}
+	n := contract.Note{Project: 42, MR: 11, Discussion: "review", ID: 1, Author: 17, SHA: r.CandidateSHA, Hash: "original", Text: "handle empty input"}
+	edited := n
+	edited.Hash = "edited"
+	edited.Text = "handle whitespace too"
+	var late *FeedbackChanged
+	if err := c.holdFeedback(r, []contract.Note{n, edited}); !errors.As(err, &late) {
+		t.Fatal(err)
+	}
+	path := c.inboxPath(r.ID)
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("inbox permissions", err)
+	}
+	stale := r
+	stale.CandidateSHA = r.BaseSHA
+	var failure *contract.Error
+	if err = c.replayFeedback(stale); !errors.As(err, &failure) || failure.Code != "evidence_stale" {
+		t.Fatal("retargeted pending feedback", err)
+	}
+	ApplyFeedback(&r, []contract.Note{n})
+	if err = c.replayFeedback(r); !errors.As(err, &late) || len(late.Notes) != 1 || late.Notes[0].Hash != edited.Hash {
+		t.Fatal("lost version", err)
+	}
+	ApplyFeedback(&r, late.Notes)
+	if err = c.replayFeedback(r); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("inbox still present", err)
+	}
+	if err = os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.replayFeedback(r); !errors.As(err, &failure) || failure.Code != "evidence_stale" {
+		t.Fatal("invalid inbox accepted", err)
 	}
 }
