@@ -154,9 +154,13 @@ func loadContext(ctx context.Context, s contract.Sources, transport http.RoundTr
 		}
 	}
 	var acceptanceLinks strings.Builder
+	fieldLinks := map[string]string{}
 	acceptance := map[string]string{}
 	for _, field := range s.AcceptanceFields {
-		value := process.Redact(acceptanceText(x.Fields[field], &acceptanceLinks), []string{os.Getenv(s.Jira.TokenEnv)})
+		var links strings.Builder
+		value := process.Redact(acceptanceText(x.Fields[field], &links), []string{os.Getenv(s.Jira.TokenEnv)})
+		fieldLinks[field] = links.String()
+		acceptanceLinks.WriteString(links.String())
 		if value == "" {
 			return nil, fmt.Errorf("missing required Jira field %s", field)
 		}
@@ -216,9 +220,22 @@ func loadContext(ctx context.Context, s contract.Sources, transport http.RoundTr
 		if limit == 0 {
 			limit = max(10, len(ids))
 		}
-		ids, err = wiki.discover(ctx, text+acceptanceLinks.String(), ids, limit)
+		resolved := map[string]string{}
+		ids, err = wiki.discover(ctx, text+acceptanceLinks.String(), ids, limit, resolved)
 		if err != nil {
 			return nil, err
+		}
+		// Preserve per-field link order even when discovery deduplicates
+		// pinned pages. Never persist raw ADF hrefs or their query strings.
+		for _, field := range s.AcceptanceFields {
+			for _, raw := range webLink.FindAllString(fieldLinks[field], -1) {
+				if id := resolved[raw]; id != "" {
+					if docs[0].AcceptancePages == nil {
+						docs[0].AcceptancePages = map[string][]string{}
+					}
+					docs[0].AcceptancePages[field] = append(docs[0].AcceptancePages[field], id)
+				}
+			}
 		}
 	}
 	for _, id := range ids {

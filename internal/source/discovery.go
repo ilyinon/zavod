@@ -15,7 +15,7 @@ var validPage = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
 
 // Never send a request to a URL taken from a document. Resolve IDs using
 // the configured endpoint only, including legacy space/title links.
-func (c Client) discover(ctx context.Context, text string, ids []string, limit int) ([]string, error) {
+func (c Client) discover(ctx context.Context, text string, ids []string, limit int, resolved map[string]string) ([]string, error) {
 	base, err := url.Parse(c.Endpoint.URL)
 	if err != nil {
 		return nil, err
@@ -83,6 +83,9 @@ func (c Client) discover(ctx context.Context, text string, ids []string, limit i
 		}
 		if !validPage.MatchString(id) {
 			continue
+		}
+		if resolved != nil {
+			resolved[raw] = id
 		}
 		if !slices.Contains(ids, id) {
 			ids = append(ids, id)

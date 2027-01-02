@@ -230,3 +230,36 @@ func TestRecoverPendingDraft(t *testing.T) {
 		t.Fatalf("recovery: %v status=%s publication=%+v title=%s puts=%d", err, got.Status, got.Publication, title, puts)
 	}
 }
+
+func TestDeliveryScanWithoutWatch(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := contract.Run{ID: contract.ID(), Status: "running", Phase: "verify_delivery", CandidateSHA: "candidate", Branch: "feature", Publish: true,
+		Publication: &contract.Publication{CandidateSHA: "candidate", Ready: true, MRIID: 11, UserID: 7, TargetSHA: "target"}}
+	r.Profile.GitLab = &contract.GitLab{BaseURL: "https://gitlab.fixture", ProjectID: 42, TargetBranch: "main", AuthEnv: "TEST_READBACK", ReviewerIDs: []int{12}, Feedback: contract.FeedbackPolicy{Mode: "suggest"}}
+	t.Setenv("TEST_READBACK", "fixture")
+	if _, err = db.Create(ctx, r, contract.ID(), "original", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Complete(ctx, r.ID, func(cur *contract.Run) error { cur.Status = "delivered"; return nil }, nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := &readbackTransport{}
+	for range 2 {
+		svc := New(ctx, db)
+		svc.Engine.Publication.HTTP.Transport = rt
+		err = svc.pollFeedback(ctx, time.Now(), map[string]time.Time{})
+		svc.Shutdown()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := db.Get(ctx, r.ID)
+	if err != nil || got.Status != "delivered" || len(got.Notes) != 1 || !got.Notes[0].Suggestion || rt.calls != 3 {
+		t.Fatal("expected one readback across restarts", got.Status, got.Notes, rt.calls, err)
+	}
+}

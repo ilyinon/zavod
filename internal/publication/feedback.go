@@ -79,9 +79,9 @@ const (
 	beforeDelivery
 )
 
-// Read the current head even on the first delivery, when no previous
+// CheckFeedback reads the current head even on the first delivery, when no previous
 // publication exists. Only actionable comments or a full page need draining.
-func (c *Client) checkFeedback(ctx context.Context, r contract.Run) error {
+func (c *Client) CheckFeedback(ctx context.Context, r contract.Run) error {
 	if r.RefreshOnly || r.Publication == nil || r.Publication.MRIID == 0 || len(r.Profile.Forge().ReviewerIDs) == 0 {
 		return nil
 	}
@@ -103,6 +103,9 @@ func (c *Client) feedback(ctx context.Context, r contract.Run, mode feedbackRead
 	mr, err := c.readMR(ctx, r, p)
 	if err != nil {
 		return nil, err
+	}
+	if mode == beforeDelivery && p.Ready && (mr.Draft || !mergeAllowed(mr.MergeStatus)) {
+		return nil, contract.Fail("evidence_stale", "MR no longer ready during feedback read")
 	}
 	if mode == beforePush && !mr.Draft {
 		return nil, contract.Fail("evidence_stale", "MR left Draft before push")
@@ -206,7 +209,7 @@ func (c *Client) feedback(ctx context.Context, r contract.Run, mode feedbackRead
 		if mode != pollNotes {
 			return nil, &FeedbackChanged{RunID: r.ID, RetryAt: latest.Add(time.Duration(delay) * time.Second).UnixMilli()}
 		}
-		return nil, contract.Fail("no_feedback", "Waiting for review batch")
+		return nil, &contract.Error{Code: "no_feedback", Message: "Waiting for review batch", Retryable: true}
 	}
 	if len(notes) == 0 {
 		if mode != pollNotes {

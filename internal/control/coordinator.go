@@ -234,6 +234,20 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 	if fresh.Workspace.Status == "delivered" {
 		return nil
 	}
+	// The release barrier also blocks queued repairs across a restart.
+	// Persist the request before any remote Draft write, even if that
+	// write later fails or the original discussion disappears.
+	captured := fresh.Workspace.Status == "releasing" && queueWorkspaceFeedback(err, &fresh, peers)
+	if captured {
+		fresh.Workspace.Status = "releasing"
+		if saveErr := s.Store.SaveWorkspace(ctx, fresh, peers); saveErr != nil {
+			return saveErr
+		}
+		fresh, peers, readErr = s.Store.Workspace(ctx, b.ID)
+		if readErr != nil {
+			return readErr
+		}
+	}
 	_, cleanup := s.reconcilePeers(ctx, fresh, peers)
 	fresh, peers, readErr = s.Store.Workspace(ctx, b.ID)
 	if readErr != nil {
@@ -242,7 +256,8 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 	if fresh.Workspace.Status == "cancelled" {
 		return cleanup
 	}
-	if cleanup == nil && !fresh.Paused && fresh.Workspace.Status == "releasing" && queueWorkspaceFeedback(err, &fresh, peers) {
+	if cleanup == nil && fresh.Workspace.Status == "releasing" && captured {
+		fresh.Workspace.Status = "building"
 		return s.Store.SaveWorkspace(ctx, fresh, peers)
 	}
 	fresh.Workspace.Status = "attention_required"
@@ -258,7 +273,7 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 }
 
 // Only the affected member re-enters implementation. Invalidate the joint
-// verdict atomically, after all provisional Ready writes were compensated.
+// verdict atomically while preserving every outstanding Draft intent.
 func queueWorkspaceFeedback(cause error, b *contract.Batch, runs []contract.Run) bool {
 	var late *publication.FeedbackChanged
 	if !errors.As(cause, &late) {
@@ -266,12 +281,13 @@ func queueWorkspaceFeedback(cause error, b *contract.Batch, runs []contract.Run)
 	}
 	for i := range runs {
 		r := &runs[i]
-		if r.ID != late.RunID || r.Status != "workspace_ci" || r.Member.Merged || r.Publication.ReadyPending {
+		if r.ID != late.RunID || r.Status != "workspace_ci" || r.Member.Merged {
 			continue
 		}
 		b.Workspace.Status = "building"
 		b.Workspace.Verified = ""
 		r.Status, r.Phase, r.NextPoll = "queued", "await_ci", late.RetryAt
+		r.Publication.Ready = false
 		if len(late.Notes) > 0 {
 			publication.ApplyFeedback(r, late.Notes)
 		}

@@ -300,6 +300,15 @@ func (e *Engine) FinishWorkspace(ctx context.Context, b contract.Batch, runs []c
 		}
 		r.Status = "delivered"
 	}
+	// A peer may have received feedback while the others were being
+	// verified. Check all live discussions at the group commit boundary.
+	for _, r := range runs {
+		if !r.Member.Merged {
+			if err := e.Publication.CheckFeedback(ctx, r); err != nil {
+				return err
+			}
+		}
+	}
 	b.Workspace.Status = "delivered"
 	return e.Store.SaveWorkspace(ctx, b, runs)
 }

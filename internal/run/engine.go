@@ -529,16 +529,26 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 		if !errors.As(err, &late) {
 			return err
 		}
-		// Never dispatch a repair while a provisional Ready is still visible.
+		// Remember the repair before Draft I/O. Keep the worker lease
+		// until readback so a retry cannot race an outstanding Ready.
+		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := e.update(persist, r, func(cur *contract.Run) error {
+			if len(late.Notes) > 0 {
+				publication.ApplyFeedback(cur, late.Notes)
+			}
+			cur.Status = "running"
+			cur.Publication.Ready = false
+			return nil
+		}); err != nil {
+			return err
+		}
 		if err := e.Publication.ReconcileDraft(ctx, r.ID); err != nil {
 			return err
 		}
 		return e.update(ctx, r, func(cur *contract.Run) error {
 			cur.Status = "queued"
 			cur.NextPoll = late.RetryAt
-			if len(late.Notes) > 0 {
-				publication.ApplyFeedback(cur, late.Notes)
-			}
 			return nil
 		})
 	default:

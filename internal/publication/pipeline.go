@@ -68,7 +68,10 @@ func nextLink(h http.Header, page int) (bool, error) {
 	return next, nil
 }
 
-type pageInfo struct{ total, pages, limit int }
+type pageInfo struct {
+	total, pages, limit int
+	promised            bool
+}
 
 func (p *pageInfo) more(h http.Header, page, size, count int) (bool, error) {
 	bad := contract.Fail("ci_transient", "inconsistent GitLab pagination")
@@ -100,9 +103,12 @@ func (p *pageInfo) more(h http.Header, page, size, count int) (bool, error) {
 	}
 	more := link || next != "" || p.total > count || p.pages > page
 	last := p.total == count || p.pages >= 0 && p.pages <= page || next == "" && h.Values("X-Next-Page") != nil
-	if more && (last || size == 0) || page > 1 && size == 0 && p.pages >= page {
+	// An explicit next page must contain records. Only a speculative
+	// probe after a full page may legitimately return an empty array.
+	if more && (last || size == 0) || size == 0 && (p.promised || page > 1 && p.pages >= page) {
 		return false, bad
 	}
+	p.promised = link || next != ""
 	if more || last {
 		return more, nil
 	}
@@ -436,7 +442,7 @@ func (c *Client) confirmJobs(ctx context.Context, g *contract.GitLab, p *contrac
 func (c *Client) confirmCI(ctx context.Context, r contract.Run, p *contract.Publication, recheckJobs bool) error {
 	g := r.Profile.Forge()
 	if recheckJobs {
-		if err := c.checkFeedback(ctx, r); err != nil {
+		if err := c.CheckFeedback(ctx, r); err != nil {
 			return err
 		}
 	}
