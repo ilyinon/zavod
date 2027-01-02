@@ -1,6 +1,7 @@
 package run
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -126,6 +127,9 @@ func (e *Engine) VerifyWorkspace(ctx context.Context, b contract.Batch, runs []c
 				return contract.Fail("revision_conflict", "workspace member changed before check")
 			}
 		}
+		if err := checkManifest(root, raw); err != nil {
+			return err
+		}
 		if check.name == "review" && w.Checks.ReviewByModel {
 			// An operator clarification, restart or refreshed local checks
 			// must not erase a confirmed defect on the same commits.
@@ -134,7 +138,7 @@ func (e *Engine) VerifyWorkspace(ctx context.Context, b contract.Batch, runs []c
 				w.Evidence = append(w.Evidence, previous)
 				return fmt.Errorf("workspace review blocked for unchanged commits, artifact %s", previous)
 			}
-			id, err := e.reviewWorkspace(ctx, root, runs, version, secrets)
+			id, err := e.reviewWorkspace(ctx, root, runs, version, secrets, raw)
 			var failure *contract.Error
 			if errors.As(err, &failure) && failure.Code == "budget_exhausted" {
 				lead := &runs[0]
@@ -178,7 +182,7 @@ func (e *Engine) VerifyWorkspace(ctx context.Context, b contract.Batch, runs []c
 				return fmt.Errorf("%s failed (%d), artifact %s", check.name, result.ExitCode, a.ID)
 			}
 		}
-		if err := cleanWorkspace(ctx, root, runs, check.name); err != nil {
+		if err := cleanWorkspace(ctx, root, runs, check.name, raw); err != nil {
 			return err
 		}
 	}
@@ -191,7 +195,28 @@ func (e *Engine) VerifyWorkspace(ctx context.Context, b contract.Batch, runs []c
 	return nil
 }
 
-func cleanWorkspace(ctx context.Context, root string, runs []contract.Run, check string) error {
+func checkManifest(root string, expected []byte) error {
+	path := filepath.Join(root, "workspace.json")
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().IsRegular() && info.Size() == int64(len(expected)) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(data, expected) {
+			return nil
+		}
+	}
+	return contract.Fail("evidence_stale", "workspace.json changed during verification")
+}
+
+func cleanWorkspace(ctx context.Context, root string, runs []contract.Run, check string, manifest []byte) error {
+	if err := checkManifest(root, manifest); err != nil {
+		return fmt.Errorf("%s: %w", check, err)
+	}
 	for _, r := range runs {
 		path := filepath.Join(root, r.Member.Name)
 		if err := workspace.Clean(ctx, path, r.CandidateSHA, ""); err != nil {

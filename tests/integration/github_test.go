@@ -47,6 +47,7 @@ func TestGitHubCycle(t *testing.T) {
 			var head, rid, branch string
 			var created, actions int
 			draft := true
+			feedbackAvailable := false
 			db.Fault = func(point string, edge fault.Edge) error {
 				if point == "git.push" && edge == fault.Before {
 					r, err := db.Get(ctx, rid)
@@ -119,6 +120,10 @@ func TestGitHubCycle(t *testing.T) {
 					draft = false
 					value = map[string]any{"data": map[string]any{"markPullRequestReadyForReview": map[string]any{"pullRequest": map[string]any{"id": "PR7", "isDraft": false}}}}
 				case "/issues/7/comments":
+					if !feedbackAvailable {
+						value = []any{}
+						break
+					}
 					value = []any{map[string]any{"id": 9, "user": map[string]any{"id": 17, "type": "User"}, "body": "/zavod fix " + head + " fix the error"}}
 				case "/pulls/7/comments":
 					value = []any{map[string]any{"id": 10, "user": map[string]any{"id": 17, "type": "User"}, "commit_id": target, "body": "/zavod fix " + head + " stale comment"}}
@@ -143,6 +148,7 @@ func TestGitHubCycle(t *testing.T) {
 			if r.Status != "delivered" || draft || created != 1 || !r.Publication.Ready || (actions == 0) != skip || !strings.Contains(r.Task, "implemented.txt") {
 				t.Fatalf("%s %+v %+v", r.Status, r.Stop, r.Publication)
 			}
+			feedbackAvailable = true
 			notes, err := svc.Engine.Publication.Feedback(ctx, r)
 			if err != nil || len(notes) != 1 || notes[0].ID != 9 {
 				t.Fatal(notes, err)

@@ -506,7 +506,7 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 		return result, err
 	}
 	if cur.Status == "cancelled" && cur.CancelOperation == a.OperationID {
-		if err = s.Engine.Publication.ReconcileDraft(ctx, id); err != nil {
+		if err = s.reconcileStoppedDraft(ctx, cur); err != nil {
 			return result, err
 		}
 	}
@@ -643,6 +643,21 @@ func (s *Service) retryDrafts() {
 	}
 }
 
+func (s *Service) reconcileStoppedDraft(ctx context.Context, cur contract.Run) error {
+	if cur.Member == nil {
+		return s.Engine.Publication.ReconcileDraft(ctx, cur.ID)
+	}
+	b, _, err := s.Store.Workspace(ctx, cur.BatchID)
+	if err != nil {
+		return err
+	}
+	// The coordinator owns active recovery, including parked conflicts.
+	if b.Workspace.Status != "cancelled" && b.Workspace.Recovering() {
+		return nil
+	}
+	return s.reconcilePeer(ctx, b, cur)
+}
+
 func (s *Service) reconcileDrafts(startup bool) {
 	// Never roll back an active CI poll. At runtime only revisit stopped
 	// runs. A queued poll may have survived a restart.
@@ -679,15 +694,7 @@ func (s *Service) reconcileDrafts(startup bool) {
 			if readErr != nil {
 				log.Printf("Draft recovery for %s failed: %v", id, readErr)
 			} else if startup || cur.Status == "cancelled" || cur.Status == "interrupted" || cur.Status == "attention_required" {
-				if cur.Member != nil && cur.Member.Suspended != nil && cur.Member.Suspended.Status == "workspace_local" {
-					var b contract.Batch
-					b, _, err = s.Store.Workspace(s.ctx, cur.BatchID)
-					if err == nil {
-						err = s.reconcilePeer(s.ctx, b, cur)
-					}
-				} else {
-					err = s.Engine.Publication.ReconcileDraft(s.ctx, id)
-				}
+				err = s.reconcileStoppedDraft(s.ctx, cur)
 				if err != nil {
 					log.Printf("Draft recovery for %s failed: %v", id, err)
 				}

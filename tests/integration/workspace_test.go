@@ -143,6 +143,8 @@ func TestWorkspaceRejectsContractMismatch(t *testing.T) {
 
 // Two independent Git HTTP remotes, each with its own pipeline.
 type workspaceRemote struct {
+	drift, duringCI, afterReady, shortPage, regress atomic.Bool
+	readyWrites, secondPage                         atomic.Int32
 	deny, draft, denyDraft, merged, closed, comment atomic.Bool
 	restores, writesAfterMerge, pushes              atomic.Int32
 	trustedAt                                       atomic.Pointer[time.Time]
@@ -224,6 +226,15 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 			mr.MergeStatus = "draft_status"
 			_ = enc.Encode(mr)
 		case path == "/projects/42/merge_requests/7":
+			if state.drift.Load() {
+				if r.Method != "GET" {
+					t.Error("write to mismatched head")
+				}
+				changed := mr
+				changed.SHA = strings.Repeat("9", 40)
+				_ = enc.Encode(changed)
+				return
+			}
 			if state.closed.Load() {
 				if r.Method != "GET" {
 					t.Error("write to closed MR")
@@ -250,6 +261,12 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 				mr.Title = info.Title
 				mr.Draft = strings.HasPrefix(mr.Title, "Draft:")
 				state.draft.Store(mr.Draft)
+				if !mr.Draft {
+					state.readyWrites.Add(1)
+					if state.afterReady.Load() {
+						state.comment.Store(true)
+					}
+				}
 				recalculating = !mr.Draft
 				mr.MergeStatus = "mergeable"
 				if mr.Draft {
@@ -278,15 +295,32 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 				if commentSHA == "" {
 					commentSHA = mr.SHA
 				}
-				fmt.Fprintf(w, `[{"id":"thread","notes":[{"id":11,"author":{"id":17},"body":"/zavod fix %s fixture_postreview"}]}]`, commentSHA)
+				request := "fixture_postreview"
+				if state.regress.Load() {
+					request = "fixture_reintroduce_bad"
+				}
+				fmt.Fprintf(w, `[{"id":"thread","notes":[{"id":11,"author":{"id":17},"body":"/zavod fix %s %s"}]}]`, commentSHA, request)
 			} else {
 				fmt.Fprint(w, "[]")
 			}
 		case path == "/projects/42/merge_requests/7/pipelines":
+			if state.duringCI.Load() {
+				state.comment.Store(true)
+			}
 			_ = enc.Encode([]publication.Pipeline{pipeline})
 		case path == "/projects/42/pipelines/1":
 			_ = enc.Encode(pipeline)
 		case path == "/projects/42/pipelines/1/jobs":
+			if state.shortPage.Load() {
+				w.Header().Set("X-Total", "2")
+				w.Header().Set("X-Per-Page", "1")
+				if r.URL.Query().Get("page") == "2" {
+					state.secondPage.Add(1)
+					fmt.Fprint(w, `[{"id":2,"name":"unit","status":"success","pipeline":{"id":1}}]`)
+					return
+				}
+				w.Header().Set("X-Next-Page", "2")
+			}
 			fmt.Fprint(w, `[{"id":1,"name":"unit","status":"success","pipeline":{"id":1}}]`)
 		case path == "/projects/42/pipelines/1/bridges":
 			fmt.Fprint(w, "[]")

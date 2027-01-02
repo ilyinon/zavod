@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"reviewloop/internal/contract"
+	"reviewloop/internal/publication"
 )
 
 // One coordinator per workspace. A separate bounded pool leaves member
@@ -204,6 +205,9 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 	poll, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	if err = s.Engine.CheckWorkspace(poll, b, runs); err != nil {
+		if queueWorkspaceFeedback(err, &b, runs) {
+			return s.Store.SaveWorkspace(ctx, b, runs)
+		}
 		for i := range runs {
 			if runs[i].Member.Merged {
 				continue
@@ -238,6 +242,9 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 	if fresh.Workspace.Status == "cancelled" {
 		return cleanup
 	}
+	if cleanup == nil && !fresh.Paused && fresh.Workspace.Status == "releasing" && queueWorkspaceFeedback(err, &fresh, peers) {
+		return s.Store.SaveWorkspace(ctx, fresh, peers)
+	}
 	fresh.Workspace.Status = "attention_required"
 	fresh.Paused = true
 	fresh.Workspace.Message = errors.Join(err, cleanup).Error()
@@ -250,31 +257,58 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 	return s.Store.SaveWorkspace(ctx, fresh, peers)
 }
 
+// Only the affected member re-enters implementation. Invalidate the joint
+// verdict atomically, after all provisional Ready writes were compensated.
+func queueWorkspaceFeedback(cause error, b *contract.Batch, runs []contract.Run) bool {
+	var late *publication.FeedbackChanged
+	if !errors.As(cause, &late) {
+		return false
+	}
+	for i := range runs {
+		r := &runs[i]
+		if r.ID != late.RunID || r.Status != "workspace_ci" || r.Member.Merged || r.Publication.ReadyPending {
+			continue
+		}
+		b.Workspace.Status = "building"
+		b.Workspace.Verified = ""
+		r.Status, r.Phase, r.NextPoll = "queued", "await_ci", late.RetryAt
+		if len(late.Notes) > 0 {
+			publication.ApplyFeedback(r, late.Notes)
+		}
+		if r.Phase == "implement" {
+			r.Member.Approved = ""
+		}
+		return true
+	}
+	return false
+}
+
 // Each pending intent is durable. Failure on one forge must not prevent
 // compensation on another. Only a previously delivered peer may be frozen.
 func (s *Service) reconcilePeers(ctx context.Context, b contract.Batch, runs []contract.Run) (bool, error) {
 	pending := false
-	var closed []string
+	blocked := map[string]string{}
 	var failures []error
 	for _, r := range runs {
 		if r.Publication == nil || !r.Publication.ReadyPending {
 			continue
 		}
 		pending = true
-		if b.Workspace.ClosedMRs[r.Member.Name] {
+		if b.Workspace.RecoveryBlocked(r.Member.Name) {
 			continue
 		}
 		if err := s.reconcilePeer(ctx, b, r); err != nil {
-			if errors.Is(err, errClosedMR) {
-				closed = append(closed, r.Member.Name)
+			var failure *contract.Error
+			if b.Workspace.Recovering() && errors.As(err, &failure) && (failure.Code == "closed_mr" || failure.Code == "merged_target" || failure.Code == "evidence_stale") {
+				blocked[r.Member.Name] = failure.Code
 				continue
 			}
 			failures = append(failures, fmt.Errorf("%s: %w", r.Member.Name, err))
 		}
 	}
 	// Other peers may have committed their Draft readbacks. Keep their
-	// revisions and every pending intent while parking the closed MRs.
-	if len(closed) > 0 {
+	// revisions and park only the peers requiring operator intervention.
+	if len(blocked) > 0 {
 		fresh, peers, err := s.Store.Workspace(ctx, b.ID)
 		if err != nil {
 			return true, err
@@ -283,15 +317,31 @@ func (s *Service) reconcilePeers(ctx context.Context, b contract.Batch, runs []c
 			return true, contract.Fail("revision_conflict", "workspace changed during recovery")
 		}
 		w := fresh.Workspace
-		if w.ClosedMRs == nil {
-			w.ClosedMRs = map[string]bool{}
+		if w.RecoveryBlocks == nil {
+			w.RecoveryBlocks = map[string]string{}
 		}
-		for _, name := range closed {
-			w.ClosedMRs[name] = true
+		maps.Copy(w.RecoveryBlocks, blocked)
+		for i, peer := range peers {
+			if blocked[peer.Member.Name] == "merged_target" {
+				// The exact MR has merged. There is no Draft to restore, but
+				// its unprocessed requests must never be marked as delivered.
+				peers[i].Publication.ReadyPending = false
+			}
 		}
 		fresh.Paused = true
 		w.Status = "attention_required"
-		w.Message = "Откройте закрытые без слияния MR и продолжите Workspace. Компоненты — " + strings.Join(slices.Sorted(maps.Keys(w.ClosedMRs)), ", ")
+		var messages []string
+		for _, name := range slices.Sorted(maps.Keys(w.RecoveryBlocks)) {
+			reason := "Проверьте MR и восстановите ожидаемый SHA перед продолжением."
+			switch w.RecoveryBlocks[name] {
+			case "closed_mr":
+				reason = "Откройте закрытый без слияния MR и продолжите Workspace."
+			case "merged_target":
+				reason = "MR уже слит. Отмените Workspace и перенесите замечание в новую задачу."
+			}
+			messages = append(messages, name+" — "+reason)
+		}
+		w.Message = strings.Join(messages, " ")
 		if err := s.Store.SaveWorkspace(ctx, fresh, peers); err != nil {
 			return true, err
 		}
@@ -299,22 +349,22 @@ func (s *Service) reconcilePeers(ctx context.Context, b contract.Batch, runs []c
 	return pending, errors.Join(failures...)
 }
 
-var errClosedMR = errors.New("MR closed without merge")
-
 func (s *Service) reconcilePeer(ctx context.Context, b contract.Batch, r contract.Run) error {
 	// A cancellation may win the race with the first merge readback.
 	// Classify the suspended peer without resuming any work.
-	suspended := b.Workspace.Status == "cancelled" && (b.Workspace.SuspendedStatus == "reopening" || len(b.Workspace.ClosedMRs) > 0) && r.Status == "cancelled" && r.Member.Suspended != nil && r.Member.Suspended.Status == "workspace_local"
-	reopening := b.Workspace.Status == "reopening" || len(b.Workspace.ClosedMRs) > 0
-	if suspended || reopening && b.Workspace.Status != "cancelled" {
+	suspended := r.Status == "cancelled" && r.Member.Suspended != nil
+	if b.Workspace.Recovering() {
 		mr, err := s.Engine.Publication.CheckMerge(ctx, r)
 		if err != nil {
 			return err
 		}
-		if mr.State == "closed" && !suspended {
-			return errClosedMR
+		if mr.State == "closed" {
+			return contract.Fail("closed_mr", "MR closed without merge")
 		}
-		if mr.State == "merged" && (suspended || r.Status == "workspace_local") {
+		if mr.State == "merged" {
+			if r.Status != "workspace_local" && !(suspended && r.Member.Suspended.Status == "workspace_local") {
+				return contract.Fail("merged_target", "MR merged with pending feedback")
+			}
 			return s.Store.Update(ctx, r.ID, func(cur *contract.Run) error {
 				if cur.Revision != r.Revision || cur.Publication.DeliveredAt == "" {
 					return contract.Fail("evidence_stale", "previous delivery changed")

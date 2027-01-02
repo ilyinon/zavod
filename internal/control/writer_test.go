@@ -22,6 +22,7 @@ func (f jiraTransport) RoundTrip(q *http.Request) (*http.Response, error) { retu
 func TestJiraOutbox(t *testing.T) {
 	testJiraOutbox(t, "", false)
 }
+func TestJiraReopenedSameHead(t *testing.T) { testJiraOutbox(t, "reopened", false) }
 func TestJiraWriteFaults(t *testing.T) {
 	testJiraOutbox(t, "", true)
 }
@@ -249,6 +250,27 @@ func testJiraOutbox(t *testing.T, requeue string, inject bool) {
 	work("done")
 	if len(links) != 1 || status != 3 || posts != 4 {
 		t.Fatal(status, links, posts)
+	}
+	if requeue == "reopened" {
+		state = "closed"
+		doWork(t, "done")
+		state = "opened"
+		if err = db.Update(ctx, r.ID, func(cur *contract.Run) error { cur.Status = "queued"; cur.RefreshOnly = true; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Update(ctx, r.ID, func(cur *contract.Run) error {
+			cur.Status = "delivered"
+			cur.RefreshOnly = false
+			cur.Publication.Ready = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rows, e := db.JiraStatus(ctx, r.ID)
+		if e != nil || len(rows) != 5 || rows[4].State != "pending" || rows[3].State != "confirmed" || posts != 4 {
+			t.Fatal("missing Done after reopening", rows, e)
+		}
+		requeue = ""
 	}
 	if err = db.Update(ctx, r.ID, func(cur *contract.Run) error { cur.Publication.Ready = false; return nil }); err != nil {
 		t.Fatal(err)

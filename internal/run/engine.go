@@ -277,6 +277,11 @@ func (e *Engine) localGates(ctx context.Context, r contract.Run) error {
 	if err := reviewObligations(r); err != nil {
 		return err
 	}
+	if ids, err := e.revertedFixes(ctx, r); err != nil {
+		return err
+	} else if len(ids) > 0 {
+		return contract.Fail("evidence_stale", "Previously fixed defects reverted. Repeat code review.")
+	}
 	if err := e.acceptance(ctx, r); err != nil {
 		return err
 	}
@@ -446,13 +451,19 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 	case "checks":
 		return e.checks(ctx, r)
 	case "code_review":
+		ids, err := e.revertedFixes(ctx, r)
+		if err != nil {
+			return err
+		}
+		if len(ids) > 0 {
+			return e.reopenFixes(ctx, r, ids)
+		}
 		return e.reviews(ctx, r, false)
 	case "publish":
 		if err := e.localGates(ctx, r); err != nil {
 			return err
 		}
-		if pending := pendingNotes(r); len(pending) > 0 {
-			note := pending[0] // All actionable notes in a batch refer to the same MR head.
+		for _, note := range pendingNotes(r) {
 			unchanged, err := workspace.SameTree(ctx, filepath.Join(e.Store.RunDir(r.ID), "work"), note.SHA, r.CandidateSHA)
 			if err != nil {
 				return err
@@ -513,7 +524,23 @@ func (e *Engine) step(ctx context.Context, r contract.Run) error {
 		}
 		return e.phase(ctx, r, "await_ci")
 	case "await_ci", "verify_delivery":
-		return e.waitCI(ctx, r)
+		err := e.waitCI(ctx, r)
+		var late *publication.FeedbackChanged
+		if !errors.As(err, &late) {
+			return err
+		}
+		// Never dispatch a repair while a provisional Ready is still visible.
+		if err := e.Publication.ReconcileDraft(ctx, r.ID); err != nil {
+			return err
+		}
+		return e.update(ctx, r, func(cur *contract.Run) error {
+			cur.Status = "queued"
+			cur.NextPoll = late.RetryAt
+			if len(late.Notes) > 0 {
+				publication.ApplyFeedback(cur, late.Notes)
+			}
+			return nil
+		})
 	default:
 		return contract.Fail("invalid_transition", "неизвестная фаза "+r.Phase)
 	}

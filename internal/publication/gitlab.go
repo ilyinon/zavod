@@ -31,6 +31,10 @@ func New(s *store.Store) *Client {
 	return &Client{Store: s, HTTP: &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 func (c *Client) request(ctx context.Context, g *contract.GitLab, method, path string, body any, out any) error {
+	return c.requestHeaders(ctx, g, method, path, body, out, nil)
+}
+
+func (c *Client) requestHeaders(ctx context.Context, g *contract.GitLab, method, path string, body, out any, headers *http.Header) error {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -84,6 +88,9 @@ func (c *Client) request(ctx context.Context, g *contract.GitLab, method, path s
 	}
 	if int64(len(data)) > limit {
 		return contract.Fail("ci_unknown", "GitLab response too large")
+	}
+	if headers != nil {
+		*headers = resp.Header
 	}
 	if out != nil {
 		if raw, ok := out.(*[]byte); ok {
@@ -263,12 +270,12 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 				old.DeliveredAt = p.PriorDelivery
 			}
 			prior.Publication = &old
-			notes, err := c.feedback(ctx, prior, true)
+			notes, err := c.feedback(ctx, prior, beforePush)
 			if err != nil {
 				return err
 			}
 			if len(notes) > 0 {
-				return &FeedbackChanged{Notes: notes}
+				return &FeedbackChanged{RunID: r.ID, Notes: notes}
 			}
 		}
 	}

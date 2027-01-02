@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
 	"reflect"
 	"slices"
@@ -42,16 +43,58 @@ func pages[T any](ctx context.Context, c *Client, g *contract.GitLab, path strin
 		sep = "&"
 	}
 	var all []T
+	total := -1
 	for page := 1; page <= 100; page++ {
 		var part []T
-		if err := c.request(ctx, g, "GET", fmt.Sprintf("%s%sper_page=100&page=%d", path, sep, page), nil, &part); err != nil {
+		var h http.Header
+		if err := c.requestHeaders(ctx, g, "GET", fmt.Sprintf("%s%sper_page=100&page=%d", path, sep, page), nil, &part, &h); err != nil {
 			return nil, err
 		}
 		if part == nil || len(part) > 100 {
 			return nil, fmt.Errorf("invalid GitLab page")
 		}
+		// A proxy or instance may cap per_page below the requested size.
+		// Advance only on this endpoint, never follow an arbitrary Link URL.
+		incomplete := contract.Fail("ci_transient", "inconsistent GitLab pagination")
+		if raw := h.Get("X-Page"); raw != "" && raw != strconv.Itoa(page) {
+			return nil, incomplete
+		}
+		if raw := h.Get("X-Total"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 || total >= 0 && total != n {
+				return nil, incomplete
+			}
+			total = n
+		}
 		all = append(all, part...)
-		if len(part) < 100 {
+		if total >= 0 && len(all) > total {
+			return nil, incomplete
+		}
+		next := h.Get("X-Next-Page")
+		if next != "" {
+			if next != strconv.Itoa(page+1) || len(part) == 0 || len(all) == total {
+				return nil, incomplete
+			}
+			continue
+		}
+		if len(all) == total {
+			return all, nil
+		}
+		if total >= 0 {
+			if len(part) == 0 || h.Values("X-Next-Page") != nil {
+				return nil, incomplete
+			}
+			continue
+		}
+		limit := 100
+		if raw := h.Get("X-Per-Page"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n <= 0 || n < len(part) {
+				return nil, incomplete
+			}
+			limit = min(n, limit)
+		}
+		if len(part) < limit || h.Values("X-Next-Page") != nil {
 			return all, nil
 		}
 	}
@@ -328,6 +371,11 @@ func (c *Client) confirmJobs(ctx context.Context, g *contract.GitLab, p *contrac
 
 func (c *Client) confirmCI(ctx context.Context, r contract.Run, p *contract.Publication, recheckJobs bool) error {
 	g := r.Profile.Forge()
+	if recheckJobs {
+		if err := c.checkFeedback(ctx, r); err != nil {
+			return err
+		}
+	}
 	if g.SkipCI || g.GitHub != nil {
 		if recheckJobs && c.BeforeReady != nil {
 			if err := c.BeforeReady(ctx, r); err != nil {

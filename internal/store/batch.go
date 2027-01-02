@@ -86,7 +86,10 @@ func (s *Store) ApplyBatch(ctx context.Context, id string, a contract.Action) (c
 			if r.Member != nil && r.Stop != nil && r.Stop.Category == "budget_exhausted" && (r.Status == "workspace_local" || r.Status == "workspace_ci") {
 				return contract.Receipt{}, contract.Fail("invalid_transition", "extend the workspace review budget before resuming")
 			}
-			if r.Publication != nil && r.Publication.ReadyPending && (r.Member == nil || !b.Workspace.ClosedMRs[r.Member.Name]) {
+			if r.Member != nil && b.Workspace.RecoveryBlocks[r.Member.Name] == "merged_target" {
+				return contract.Receipt{}, contract.Fail("invalid_transition", "MR уже слит. Отмените Workspace и перенесите замечание в новую задачу.")
+			}
+			if r.Publication != nil && r.Publication.ReadyPending && (r.Member == nil || !b.Workspace.RecoveryBlocked(r.Member.Name)) {
 				return contract.Receipt{}, contract.Fail("invalid_transition", "finish Draft recovery before resuming workspace")
 			}
 		}
@@ -95,7 +98,8 @@ func (s *Store) ApplyBatch(ctx context.Context, id string, a contract.Action) (c
 	if !b.Paused && b.Workspace != nil && b.Workspace.Status == "attention_required" {
 		b.Workspace.Status = "building"
 		// Recheck identity and restore Draft before the queue can dispatch.
-		if len(b.Workspace.ClosedMRs) > 0 {
+		if b.Workspace.Recovering() {
+			b.Workspace.RecoveryBlocks = nil
 			b.Workspace.Status = "reopening"
 			b.Workspace.ClosedMRs = nil
 		}

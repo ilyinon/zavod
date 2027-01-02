@@ -83,6 +83,7 @@ func testRepublish(t *testing.T, tc string) {
 	created := 0
 	missingJob := false
 	repairing := false
+	feedbackAvailable := false
 	exposed := false
 	changed := false
 	graphReads := 0
@@ -223,6 +224,10 @@ func testRepublish(t *testing.T, tc string) {
 			}
 			_ = json.NewEncoder(w).Encode(mr)
 		case path == "/projects/42/merge_requests/11/discussions":
+			if !feedbackAvailable {
+				fmt.Fprint(w, "[]")
+				return
+			}
 			if !repairing {
 				requestText = "/zavod fix " + mr.SHA + " " + requestText
 				repairing = true
@@ -558,6 +563,7 @@ func testRepublish(t *testing.T, tc string) {
 	}
 	delivered := waitRun(t, ctx, s, local.ID, "delivered")
 	mu.Lock()
+	feedbackAvailable = true
 	count := created
 	mu.Unlock()
 	if count != 1 || delivered.Publication == nil || !delivered.Publication.Ready || delivered.Publication.ReadyPending {
