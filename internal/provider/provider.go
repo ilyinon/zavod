@@ -100,6 +100,12 @@ func codex(ctx context.Context, r Request, c contract.Connection, model contract
 	if binary == "" {
 		binary = "codex"
 	}
+	if c.ChatGPTOnly {
+		if err := CheckChatGPT(ctx); err != nil {
+			return nil, nil, err
+		}
+		binary = "codex"
+	}
 	schemaPath := filepath.Join(r.ExecutionDir, r.Job.AttemptID+".schema.json")
 	data, _ := json.Marshal(Schema(r.Job.Role))
 	if err := process.Atomic(schemaPath, data, 0600); err != nil {
@@ -110,15 +116,15 @@ func codex(ctx context.Context, r Request, c contract.Connection, model contract
 	if r.Job.Role == "author" {
 		sandbox = "workspace-write"
 	}
-	args := []string{binary, "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "--json", "--color", "never", "--sandbox", sandbox, "--model", model.Model, "--cd", r.Root, "--output-schema", schemaPath, "--output-last-message", finalPath, "-c", "mcp_servers={}", "-c", "web_search=\"disabled\""}
+	args := []string{binary, "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "--json", "--color", "never", "--sandbox", sandbox, "--cd", r.Root, "--output-schema", schemaPath, "--output-last-message", finalPath, "-c", "mcp_servers={}", "-c", "web_search=\"disabled\""}
+	if !c.ChatGPTOnly || model.Model != "auto" {
+		args = append(args, "--model", model.Model)
+	}
 	if model.ReasoningEffort != "" {
 		args = append(args, "-c", "model_reasoning_effort="+strconv.Quote(model.ReasoningEffort))
 	}
 	args = append(args, "-")
-	env := process.Env(nil)
-	if value := os.Getenv("CODEX_HOME"); value != "" {
-		env = append(env, "CODEX_HOME="+value)
-	}
+	env := codexEnv()
 	secrets := []string{}
 	for _, connection := range r.Profile.Connections {
 		if connection.AuthEnv != "" {
@@ -165,7 +171,17 @@ func codex(ctx context.Context, r Request, c contract.Connection, model contract
 func (c *Client) httpCall(ctx context.Context, r Request, connection contract.Connection, model contract.Model) ([]byte, []byte, error) {
 	tools := NewTools(r)
 	tools.fault = c.Fault
-	items := []any{map[string]any{"role": "user", "content": r.Prompt}}
+	prompt := r.Prompt
+	// JSON mode enforces syntax only. Give the model the same role contract
+	// that we validate after the final tool call.
+	if connection.OutputFormat == "json_object" {
+		schema, err := json.Marshal(Schema(r.Job.Role))
+		if err != nil {
+			return nil, nil, err
+		}
+		prompt += "\nFinal JSON response schema:\n" + string(schema)
+	}
+	items := []any{map[string]any{"role": "user", "content": prompt}}
 	var transcript bytes.Buffer
 	for turn := 0; turn < r.Profile.Limits.Turns; turn++ {
 		format := map[string]any{"type": "json_schema", "name": "reviewloop_result", "schema": Schema(r.Job.Role), "strict": true}

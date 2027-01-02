@@ -39,6 +39,7 @@ func (s *Server) RPCHandler() http.Handler {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	s.modelRoutes(mux)
 	mux.HandleFunc("GET /api/v1/bootstrap", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]string{"token": s.Token, "url": s.URL}, nil)
 	})

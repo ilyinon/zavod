@@ -31,6 +31,7 @@ import { Icon, type IconName } from "./Icon";
 import { History } from "./History";
 import { CurrentStageDetails, describeWork, JobActivity, ReviewJobReport, ReviewProgress, type ReviewRound } from "./WorkDetails";
 import { reviewBeforeStop } from "./reviewFeedback";
+import { ModelPicker, ModelSettings, useModels } from "./ModelSettings";
 import "./style.css";
 
 const GraphView = lazy(() => import("./GraphView"));
@@ -348,6 +349,9 @@ function App() {
         >
           {connected ? "Подключён" : "Соединение восстанавливается"}
         </span>
+        <button className="settings-button" onClick={() => setModal("settings")} aria-label="Настройки моделей">
+          <Icon name="settings" /><span>Настройки</span>
+        </button>
       </header>
       <div className="app-body">
         <aside className="sidebar" aria-label="Запуски">
@@ -559,10 +563,10 @@ function App() {
       </div>
       {modal && (
         <Modal
-          title={modal === "new" ? "Новый запуск" : run ? actionName(run, modal) : actionLabels[modal]}
+          title={modal === "settings" ? "Настройки моделей" : modal === "new" ? "Новый запуск" : run ? actionName(run, modal) : actionLabels[modal]}
           onClose={() => setModal(null)}
         >
-          {modal === "new" ? (
+          {modal === "settings" ? <ModelSettings/> : modal === "new" ? (
             <NewRun
               onCreated={(id) => {
                 selectRun(id);
@@ -593,6 +597,7 @@ function Modal({
   children: React.ReactNode;
   onClose: () => void;
 }) {
+  const titleID = React.useId();
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current;
@@ -600,9 +605,9 @@ function Modal({
     return () => dialog?.close();
   }, []);
   return (
-    <dialog ref={ref} onCancel={onClose} aria-labelledby="dialog-title">
+    <dialog ref={ref} onCancel={onClose} aria-labelledby={titleID}>
       <div className="dialog-heading">
-        <h2 id="dialog-title">{title}</h2>
+        <h2 id={titleID}>{title}</h2>
         <button onClick={onClose} aria-label="Закрыть">
           ×
         </button>
@@ -613,6 +618,16 @@ function Modal({
 }
 function NewRun({onCreated}: {onCreated: (id: string) => void}) {
   const [mode, change] = useState("local");
+  const [settings, showSettings] = useState(false);
+  const [selected, select] = useState<string>();
+  const models = useModels();
+  const entries = models.data ?? [];
+  const modelID = selected ?? entries.find(m => m.active)?.id ?? "";
+  const missing = !!modelID && !entries.some(m => m.id === modelID);
+  // A refresh in another tab must not switch the provider of a draft.
+  useEffect(() => {
+    if (models.isFetchedAfterMount && models.data && selected === undefined) select(modelID);
+  }, [models.isFetchedAfterMount, models.data, modelID, selected]);
   return <>
     <div className="project-modes" role="group" aria-label="Тип проекта">
       {[["local", "Local", "GitHub или Git"], ["project", "Project", "Jira + GitLab"], ["workspace", "Workspace", "Несколько репозиториев"]].map(([id,title,detail]) =>
@@ -620,14 +635,26 @@ function NewRun({onCreated}: {onCreated: (id: string) => void}) {
           <strong>{title}</strong><small>{detail}</small>
         </button>)}
     </div>
-    {mode === "workspace" ? <WorkspaceForm onCreated={onCreated}/> : <SingleRun key={mode} project={mode === "project"} onCreated={onCreated}/>}
+    <ModelPicker entries={entries} value={modelID} select={select} configure={() => showSettings(true)}/>
+    <ErrorMessage error={models.error || (missing && "Подключение удалено. Выбери другую модель.")}/>
+    <fieldset className="model-form" disabled={!models.isFetchedAfterMount || missing || !!models.error}>
+      {mode === "workspace" ? <WorkspaceForm modelID={modelID} onCreated={onCreated}/> :
+        <SingleRun key={mode} modelID={modelID} project={mode === "project"} onCreated={onCreated}/>}
+    </fieldset>
+    {settings && <Modal title="Настройки моделей" onClose={() => showSettings(false)}>
+      <ModelSettings onChange={id => { select(id); showSettings(false); }}/>
+    </Modal>}
   </>;
 }
-function SingleRun({ project, onCreated }: { project: boolean; onCreated: (id: string) => void }) {
+function SingleRun({ modelID, project, onCreated }: { modelID: string; project: boolean; onCreated: (id: string) => void }) {
   const cache = useQueryClient();
   const [profile, setProfile] = useState<Profile | undefined>();
   const [fromIssue, setIssue] = useState(false);
   const [fileError, setFileError] = useState("");
+  const [inputError, setInputError] = useState("");
+  const [reading, setReading] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const needsProfile = !modelID || project || fromIssue;
   const operation = useRef(crypto.randomUUID());
   const mutation = useMutation({
     mutationFn: (input: unknown) => api<{ run_id: string }>("/runs", input),
@@ -641,8 +668,8 @@ function SingleRun({ project, onCreated }: { project: boolean; onCreated: (id: s
       onSubmit={(event) => {
         event.preventDefault();
         const fields = new FormData(event.currentTarget);
-        if (!profile || (project && (!profile.sources || profile.github)) || (fromIssue && !profile.github)) {
-          setFileError(!profile ? "Выбери JSON профиля." : project ? "Для Project нужен профиль с источником Jira." : "Для импорта Issue нужен профиль GitHub.");
+        if ((needsProfile && !profile) || (project && (!profile?.sources || profile.github)) || (fromIssue && !profile?.github)) {
+          setInputError(!profile ? "Подключи модель или выбери JSON профиля." : project ? "Для Project нужен профиль с источником Jira." : "Для импорта Issue нужен профиль GitHub.");
           return;
         }
         mutation.mutate({
@@ -656,6 +683,7 @@ function SingleRun({ project, onCreated }: { project: boolean; onCreated: (id: s
           task_source_label: "dashboard",
           bugfix: fields.get("bugfix") === "on",
           profile,
+          saved_model_id: modelID || undefined,
           review_mode: fields.get("review_mode"),
           publish: fields.get("publish") === "on",
         });
@@ -678,7 +706,7 @@ function SingleRun({ project, onCreated }: { project: boolean; onCreated: (id: s
         <input name="base" defaultValue="HEAD" required />
       </label>
       {project ? <p className="muted">Описание и документы будут загружены по ключу Jira из источников профиля.</p> : <>
-      <label className="checkbox"><input type="checkbox" checked={fromIssue} onChange={e=>setIssue(e.target.checked)}/> Импортировать GitHub Issue</label>
+      <label className="checkbox"><input type="checkbox" checked={fromIssue} onChange={e=>{setIssue(e.target.checked);setInputError("");}}/> Импортировать GitHub Issue</label>
       {fromIssue ? <label>Номер Issue<input type="number" min={1} required name="issue" /></label> : <label>
         Задача
         <textarea
@@ -688,32 +716,35 @@ function SingleRun({ project, onCreated }: { project: boolean; onCreated: (id: s
           placeholder="Требуемое поведение и критерии проверки"
         />
       </label>}</>}
-      <label>
-        Профиль моделей
-        <input
-          type="file"
-          accept=".json,application/json"
-          required
-          onChange={async (event) => {
-            try {
+      {!needsProfile && !profile && <p className="muted">Без профиля проекта завод запустит <code>go test ./...</code> на хосте. Для других проверок загрузи профиль.</p>}
+      <details className="profile-options" open={project || fromIssue || !!profile || !!fileError}>
+        <summary>Профиль проекта{needsProfile ? " · обязателен" : " · проверки и интеграции"}</summary>
+        <label>Файл профиля JSON
+          <input ref={fileInput} type="file" accept=".json,application/json" required={needsProfile} disabled={reading}
+            onChange={async event => {
               const file = event.target.files?.[0];
-              setProfile(
-                file ? (JSON.parse(await file.text()) as Profile) : undefined,
-              );
-              setFileError("");
-            } catch {
+              setInputError("");
+              setReading(true);
               setProfile(undefined);
-              setFileError("Профиль должен содержать корректный JSON.");
-            }
-          }}
-        />
-      </label>
-      {profile && (
-        <p className="muted">
-          Профиль загружен. Модели, проверки и лимиты будут зафиксированы при
-          запуске.
-        </p>
-      )}
+              try {
+                if (file) {
+                  const data = JSON.parse(await file.text());
+                  if (!data || data.schema_version !== 1) throw Error();
+                  setProfile(data);
+                }
+                setFileError("");
+              } catch {
+                setFileError("Проверь JSON профиля и schema_version.");
+              } finally { setReading(false); }
+            }}/>
+        </label>
+        {(profile || fileError) && <button type="button" onClick={() => {
+          if (fileInput.current) fileInput.current.value = "";
+          setProfile(undefined);
+          setFileError("");
+        }}>Убрать профиль</button>}
+        {modelID && <p className="muted">Выбранная модель заменит модели всех ролей и отключит резервные подключения профиля.</p>}
+      </details>
       <ReviewModeField />
       <label className="checkbox">
         <input name="bugfix" type="checkbox" /> Исправление ошибки · начать с регрессионного теста (нужен regression_image)
@@ -721,8 +752,8 @@ function SingleRun({ project, onCreated }: { project: boolean; onCreated: (id: s
       <label className="checkbox">
         <input name="publish" type="checkbox" disabled={!profile?.github && !profile?.gitlab}/> {!profile?.github && !profile?.gitlab ? "Опубликовать после проверки · добавь GitHub или GitLab в профиль" : profile?.github ? "Разрешить публикацию PR через GitHub" : "Разрешить публикацию MR через GitLab"}
       </label>
-      <ErrorMessage error={fileError || mutation.error} />
-      <button type="submit" className="primary" disabled={mutation.isPending}>
+      <ErrorMessage error={fileError || inputError || mutation.error} />
+      <button type="submit" className="primary" disabled={mutation.isPending || reading || !!fileError || (needsProfile && !profile)}>
         {mutation.isPending ? "Создание…" : "Запустить"}
       </button>
     </form>
@@ -1356,7 +1387,7 @@ function Publication({ run }: { run: Run }) {
     </>
   );
 }
-function WorkspaceForm({onCreated}: {onCreated: (id: string) => void}) {
+function WorkspaceForm({modelID, onCreated}: {modelID: string; onCreated: (id: string) => void}) {
   const [manifest, setManifest] = useState<{key?: string; task_text?: string; sources?: unknown; components?: {name: string}[]}>();
   const [problem, setProblem] = useState("");
   const cache = useQueryClient();
@@ -1372,9 +1403,10 @@ function WorkspaceForm({onCreated}: {onCreated: (id: string) => void}) {
     event.preventDefault();
     if (!manifest) return;
     const data = new FormData(event.currentTarget);
-    create.mutate({...manifest, key:data.get("key"), operation_id:operation.current,
+    create.mutate({...manifest, saved_model_id:modelID || undefined, key:data.get("key"), operation_id:operation.current,
       task_text:manifest.sources ? undefined : data.get("task"), publish:data.has("publish")});
   }}>
+    {modelID && <p className="muted">Выбранная модель заменит модели и резервные подключения всех компонентов. Проверки останутся из профилей.</p>}
     <label>Манифест Workspace
       <input required type="file" accept=".json,application/json" onChange={async e=>{
         setManifest(undefined);
