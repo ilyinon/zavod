@@ -24,6 +24,20 @@ func (e *Engine) WorkspaceVersion(runs []contract.Run) string {
 	return contract.Digest(versions)
 }
 
+// BindUpstream invalidates approvals when a dependency changes. Keep
+// the worktree and outstanding review obligations.
+func (e *Engine) BindUpstream(r *contract.Run, patch string) {
+	version := contract.Digest([]string{r.InputVersion, patch})
+	if r.Status == "workspace_blocked" {
+		r.InputVersion = version
+	} else {
+		invalidatePlan(r, version)
+	}
+	r.Member.Upstream = patch
+	r.Member.Approved = ""
+	r.Status = "queued"
+}
+
 func (e *Engine) Upstream(ctx context.Context, r contract.Run) (string, error) {
 	repo := filepath.Join(e.Store.RunDir(r.ID), "work")
 	patch, err := workspace.Git(ctx, repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=1", r.BaseSHA, r.CandidateSHA, "--")
@@ -212,7 +226,11 @@ func (e *Engine) FinishWorkspace(ctx context.Context, b contract.Batch, runs []c
 			continue
 		}
 		r.Publication.ReadyPending = false
-		r.Publication.DeliveredAt = contract.Now()
+		// DeliveredAt is the feedback boundary for this SHA, not the
+		// time when an unrelated peer completed its latest repair.
+		if r.Publication.DeliveredAt == "" {
+			r.Publication.DeliveredAt = contract.Now()
+		}
 		data, _ := json.Marshal(r.Publication)
 		a, err := e.Store.File(r.ID, "", "delivery_evidence", data, e.secrets(*r))
 		if err != nil {
@@ -221,7 +239,13 @@ func (e *Engine) FinishWorkspace(ctx context.Context, b contract.Batch, runs []c
 		if err = e.Store.Register(ctx, a); err != nil {
 			return err
 		}
-		r.Gates["publication"] = contract.Gate{Kind: "publication", SHA: r.CandidateSHA, Target: r.CandidateSHA, Artifacts: []string{a.ID}, ObservedAt: contract.Now()}
+		var reviewed string
+		if notes := pendingNotes(*r); len(notes) > 0 {
+			reviewed = contract.Digest(notes)
+		} else if prev := r.Gates["publication"]; prev.SHA == r.CandidateSHA && r.Gates["code"].Target != reviewTarget(*r, false) {
+			reviewed = prev.ReviewedNotes
+		}
+		r.Gates["publication"] = contract.Gate{ReviewedNotes: reviewed, Kind: "publication", SHA: r.CandidateSHA, Target: r.CandidateSHA, Artifacts: []string{a.ID}, ObservedAt: contract.Now()}
 		for j := range r.Notes {
 			r.Notes[j].Pending = false
 		}

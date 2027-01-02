@@ -44,12 +44,13 @@ type WorkspaceSuspension struct {
 }
 
 type Member struct {
-	Suspended *WorkspaceSuspension `json:"suspended,omitempty"`
-	Merged    bool                 `json:"merged,omitempty"`
-	Name      string               `json:"name"`
-	Depends   []string             `json:"depends_on,omitempty"`
-	Lead      bool                 `json:"lead,omitempty"`
-	Approved  string               `json:"approved,omitempty"`
-	Plan      string               `json:"plan"`
-	Upstream  string               `json:"upstream,omitempty"`
+	Suspended       *WorkspaceSuspension `json:"suspended,omitempty"`
+	Merged          bool                 `json:"merged,omitempty"`
+	Name            string               `json:"name"`
+	Depends         []string             `json:"depends_on,omitempty"`
+	Lead            bool                 `json:"lead,omitempty"`
+	Approved        string               `json:"approved,omitempty"`
+	Plan            string               `json:"plan"`
+	UpstreamVersion string               `json:"upstream_version,omitempty"`
+	Upstream        string               `json:"upstream,omitempty"`
 }

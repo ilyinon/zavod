@@ -47,11 +47,31 @@ func pendingNotes(r contract.Run) []contract.Note {
 }
 
 func reviewTarget(r contract.Run, plan bool) string {
+	var digest string
+	if notes := pendingNotes(r); len(notes) > 0 {
+		digest = contract.Digest(notes)
+	}
+	return reviewTargetWithNotes(r, plan, digest)
+}
+
+// Closing verified notes changes the pending list, not what was reviewed.
+// Only use the recorded digest to verify the same delivered code gate.
+func codeReviewCurrent(r contract.Run) bool {
+	gate := r.Gates["code"]
+	if gate.Target == reviewTarget(r, false) {
+		return true
+	}
+	prior := r.Gates["publication"]
+	return r.Member != nil && prior.SHA == r.CandidateSHA && prior.ReviewedNotes != "" &&
+		len(pendingNotes(r)) == 0 && gate.Target == reviewTargetWithNotes(r, false, prior.ReviewedNotes)
+}
+
+func reviewTargetWithNotes(r contract.Run, plan bool, digest string) string {
 	parts := []string{r.InputVersion, r.PlanVersion, r.BaseSHA, r.CandidateSHA, contract.Digest(r.Profile.Models), "review-v6", r.Profile.Route, r.Route, judgePrompt}
 	if !plan {
 		parts = append(parts, r.Gates["checks"].Target)
-		if notes := pendingNotes(r); len(notes) > 0 {
-			parts = append(parts, contract.Digest(notes))
+		if digest != "" {
+			parts = append(parts, digest)
 		}
 	}
 	for _, role := range contract.Reviewers {

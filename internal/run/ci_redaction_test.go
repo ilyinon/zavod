@@ -29,7 +29,7 @@ func TestCIFailureRedactedBeforePersistence(t *testing.T) {
 	t.Setenv("REVIEWLOOP_TEST_GITLAB", secrets[0])
 	t.Setenv("REVIEWLOOP_TEST_MODEL", secrets[1])
 	t.Setenv("REVIEWLOOP_TEST_EXEC", secrets[2])
-	r := contract.Run{ID: contract.ID(), Branch: "reviewloop/test", CandidateSHA: "candidate", Phase: "await_ci", Status: "running", InputVersion: "inputs", Publication: &contract.Publication{UserID: 7, MRIID: 11, TargetSHA: "target"}}
+	r := contract.Run{ID: contract.ID(), Branch: "reviewloop/test", BaseSHA: "target", CandidateSHA: "candidate", Phase: "await_ci", Status: "running", InputVersion: "inputs", Publication: &contract.Publication{UserID: 7, MRIID: 11, TargetSHA: "target"}}
 	r.Profile.GitLab = &contract.GitLab{RequiredJobs: []string{"unit"}, BaseURL: "https://gitlab.fixture", ProjectID: 42, AuthEnv: "REVIEWLOOP_TEST_GITLAB", TargetBranch: "main", PipelineKind: "branch", TargetPolicy: "require_same_target"}
 	r.Profile.Connections = map[string]contract.Connection{"model": {AuthEnv: "REVIEWLOOP_TEST_MODEL"}}
 	r.Profile.Execution.SecretEnv = map[string]string{"EXEC": "REVIEWLOOP_TEST_EXEC"}

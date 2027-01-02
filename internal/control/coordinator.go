@@ -84,6 +84,13 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 	if w.Status == "reopening" || w.Status == "releasing" {
 		w.Status = "building"
 		for i, r := range runs {
+			if r.Status == "workspace_local" && !r.Member.Merged && !s.Engine.ChecksCurrent(r) {
+				runs[i].Phase = "checks"
+				runs[i].Status = "queued"
+				runs[i].CheckCycle = 0
+				delete(r.Gates, "checks")
+				delete(r.Gates, "code")
+			}
 			if r.Status == "workspace_ci" && !r.Member.Merged {
 				runs[i].Status = "queued"
 				runs[i].Phase = "await_ci"
@@ -91,9 +98,11 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 		}
 		return s.Store.SaveWorkspace(ctx, b, runs)
 	}
-	byName := map[string]contract.Run{}
-	for _, r := range runs {
-		byName[r.Member.Name] = r
+	// Runs are topologically ordered. A refreshed dependency becomes
+	// queued immediately, so its own consumers wait for its new candidate.
+	byName := map[string]*contract.Run{}
+	for i := range runs {
+		byName[runs[i].Member.Name] = &runs[i]
 	}
 	change, all, ci := false, true, true
 	for i, r := range runs {
@@ -103,30 +112,49 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 		if r.Status != "workspace_local" && r.Status != "workspace_ci" {
 			all = false
 		}
-		if r.Status != "workspace_blocked" {
+		if len(r.Member.Depends) == 0 || r.Member.Merged || (r.Status != "workspace_blocked" && r.Status != "workspace_local" && r.Status != "workspace_ci") {
+			continue
+		}
+		// Avoid repeated Git reads while waiting for other pipelines.
+		var versions []string
+		for _, dep := range r.Member.Depends {
+			prev := byName[dep]
+			if prev == nil {
+				return contract.Fail("evidence_stale", "unknown workspace dependency")
+			}
+			if prev.Status != "workspace_local" && prev.Status != "workspace_ci" {
+				versions = nil
+				break
+			}
+			versions = append(versions, dep, prev.BaseSHA, prev.CandidateSHA)
+		}
+		if len(versions) == 0 {
+			continue
+		}
+		version := contract.Digest(versions)
+		if r.Member.UpstreamVersion == version {
 			continue
 		}
 		var refs strings.Builder
-		ready := true
 		for _, dep := range r.Member.Depends {
 			prev := byName[dep]
-			if prev.Status != "workspace_local" {
-				ready = false
-				break
+			if refs.Len() >= 48000 {
+				fmt.Fprintf(&refs, "%s %s\n", dep, prev.CandidateSHA)
+				continue
 			}
-			patch, err := s.Engine.Upstream(ctx, prev)
+			patch, err := s.Engine.Upstream(ctx, *prev)
 			if err != nil {
 				return err
 			}
-			if refs.Len() < 48000 {
-				refs.WriteString(patch)
-			}
+			refs.WriteString(patch)
 		}
-		if ready {
-			runs[i].Member.Upstream = refs.String()
-			runs[i].InputVersion = contract.Digest([]string{r.InputVersion, refs.String()})
-			runs[i].Status = "queued"
-			change = true
+		// Existing workspaces may have only a patch, without the version.
+		change = true
+		runs[i].Member.UpstreamVersion = version
+		if r.Member.Upstream != refs.String() || r.Status == "workspace_blocked" {
+			s.Engine.BindUpstream(&runs[i], refs.String())
+			w.Verified = ""
+			w.Evidence = nil
 		}
 	}
 	if change {
@@ -238,7 +266,10 @@ func (s *Service) reconcilePeers(ctx context.Context, b contract.Batch, runs []c
 }
 
 func (s *Service) reconcilePeer(ctx context.Context, b contract.Batch, r contract.Run) error {
-	if b.Workspace.Status == "reopening" && r.Status == "workspace_local" {
+	// A cancellation may win the race with the first merge readback.
+	// Classify the suspended peer without resuming any work.
+	suspended := b.Workspace.Status == "cancelled" && b.Workspace.SuspendedStatus == "reopening" && r.Status == "cancelled" && r.Member.Suspended != nil && r.Member.Suspended.Status == "workspace_local"
+	if suspended || b.Workspace.Status == "reopening" && r.Status == "workspace_local" {
 		mr, err := s.Engine.Publication.CheckMerge(ctx, r)
 		if err != nil {
 			return err
@@ -249,7 +280,11 @@ func (s *Service) reconcilePeer(ctx context.Context, b contract.Batch, r contrac
 					return contract.Fail("evidence_stale", "previous delivery changed")
 				}
 				cur.Member.Merged = true
-				cur.Status = "workspace_ci"
+				if suspended {
+					cur.Member.Suspended.Status = "workspace_ci"
+				} else {
+					cur.Status = "workspace_ci"
+				}
 				cur.Phase = "verify_delivery"
 				cur.Publication.ReadyPending = false
 				cur.Publication.Ready = true

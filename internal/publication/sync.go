@@ -13,6 +13,26 @@ import (
 	"reviewloop/internal/workspace"
 )
 
+// The diff reviewed by the agents starts at BaseSHA. A moving GitLab
+// target is safe only when the MR still has exactly that merge base.
+func (c *Client) reviewedBase(ctx context.Context, r contract.Run, target string) error {
+	if target != "" && target == r.BaseSHA {
+		return nil
+	}
+	g := r.Profile.Forge()
+	if target != "" && r.BaseSHA != "" && g.GitHub == nil && !g.SyncTarget && g.TargetPolicy == "refresh_mergeability" {
+		if _, err := c.fetchTarget(ctx, r, target); err != nil {
+			return err
+		}
+		work := filepath.Join(c.Store.RunDir(r.ID), "work")
+		base, err := workspace.Git(ctx, work, "merge-base", "--all", target, r.CandidateSHA)
+		if err == nil && base == r.BaseSHA {
+			return nil
+		}
+	}
+	return contract.Fail("evidence_stale", "Remote target does not match the reviewed base. Sync the base and repeat checks and review.")
+}
+
 // Fetch an observed target without changing the checked-out branch.
 func (c *Client) SyncTarget(ctx context.Context, r contract.Run) (string, error) {
 	g := r.Profile.GitLab
@@ -23,6 +43,11 @@ func (c *Client) SyncTarget(ctx context.Context, r contract.Run) (string, error)
 	if sha == r.BaseSHA {
 		return "", nil
 	}
+	return c.fetchTarget(ctx, r, sha)
+}
+
+func (c *Client) fetchTarget(ctx context.Context, r contract.Run, sha string) (string, error) {
+	g := r.Profile.GitLab
 	if !regexp.MustCompile("^[a-f0-9]{40}([a-f0-9]{24})?$").MatchString(sha) {
 		return "", fmt.Errorf("invalid GitLab target SHA")
 	}

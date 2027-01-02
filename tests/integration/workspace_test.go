@@ -144,7 +144,8 @@ func TestWorkspaceRejectsContractMismatch(t *testing.T) {
 // Two independent Git HTTP remotes, each with its own pipeline.
 type workspaceRemote struct {
 	deny, draft, denyDraft, merged, comment atomic.Bool
-	restores, writesAfterMerge              atomic.Int32
+	restores, writesAfterMerge, pushes      atomic.Int32
+	trustedAt                               atomic.Pointer[time.Time]
 }
 
 func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) string {
@@ -164,12 +165,15 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 	var mu sync.Mutex
 	var mr publication.MR
 	var recalculating bool
-	var origin string
+	var origin, commentSHA string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if state.merged.Load() && r.Method != "GET" {
 			state.writesAfterMerge.Add(1)
 		}
 		if strings.HasPrefix(r.URL.Path, "/project.git") {
+			if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
+				state.pushes.Add(1)
+			}
 			gitHandler.ServeHTTP(w, r)
 			return
 		}
@@ -258,8 +262,14 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 			}
 			_ = enc.Encode(mr)
 		case path == "/projects/42/merge_requests/7/discussions":
-			if state.comment.Load() {
-				fmt.Fprintf(w, `[{"id":"thread","notes":[{"id":11,"author":{"id":17},"body":"/zavod fix %s fixture_postreview"}]}]`, mr.SHA)
+			if created := state.trustedAt.Load(); created != nil {
+				fmt.Fprintf(w, `[{"id":"api-comment","notes":[{"id":45,"author":{"id":17},"created_at":%q,"body":"fix validation of empty requests"}]}]`, created.UTC().Format(time.RFC3339Nano))
+			} else if state.comment.Load() {
+				// Existing comments do not retarget themselves after a push.
+				if commentSHA == "" {
+					commentSHA = mr.SHA
+				}
+				fmt.Fprintf(w, `[{"id":"thread","notes":[{"id":11,"author":{"id":17},"body":"/zavod fix %s fixture_postreview"}]}]`, commentSHA)
 			} else {
 				fmt.Fprint(w, "[]")
 			}

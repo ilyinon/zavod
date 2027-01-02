@@ -268,7 +268,7 @@ func (e *Engine) localGates(ctx context.Context, r contract.Run) error {
 			}
 		}
 	}
-	if r.Gates["code"].Target != reviewTarget(r, false) {
+	if !codeReviewCurrent(r) {
 		return contract.Fail("evidence_stale", "Code review does not cover this candidate and input")
 	}
 	if r.Bugfix && (r.RegressionProof == "" || !slices.Contains(r.Gates["checks"].Artifacts, r.RegressionProof)) {

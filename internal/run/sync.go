@@ -15,8 +15,12 @@ import (
 )
 
 func resetInputs(r *contract.Run, version string) {
-	r.InputVersion = version
 	r.Revisions++
+	invalidatePlan(r, version)
+}
+
+func invalidatePlan(r *contract.Run, version string) {
+	r.InputVersion = version
 	r.Phase = "plan"
 	r.Plan = ""
 	r.PlanVersion = ""

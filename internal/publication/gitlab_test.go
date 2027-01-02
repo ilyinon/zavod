@@ -28,7 +28,7 @@ func fixtureClient(t *testing.T, failed bool) (*Client, contract.Run, *store.Sto
 	candidate := strings.Repeat("1", 40)
 	target := strings.Repeat("2", 40)
 	g := &contract.GitLab{BaseURL: "https://gitlab.audit", ProjectID: 42, AuthEnv: "AUDIT_GITLAB_TOKEN", TargetBranch: "main", RequiredJobs: []string{"unit"}, PipelineKind: "branch", TargetPolicy: "require_same_target"}
-	r := contract.Run{ID: contract.ID(), Branch: "reviewloop/audit", CandidateSHA: candidate, Status: "running", Profile: contract.Profile{GitLab: g}, Publication: &contract.Publication{UserID: 7, MRIID: 11, CandidateSHA: candidate, TargetSHA: target}}
+	r := contract.Run{ID: contract.ID(), Branch: "reviewloop/audit", BaseSHA: target, CandidateSHA: candidate, Status: "running", Profile: contract.Profile{GitLab: g}, Publication: &contract.Publication{UserID: 7, MRIID: 11, CandidateSHA: candidate, TargetSHA: target}}
 	r.Profile.Execution.SecretEnv = map[string]string{"SECRET": "AUDIT_EXEC_SECRET"}
 	if _, err = db.Create(context.Background(), r, contract.ID(), "audit", nil); err != nil {
 		t.Fatal(err)
