@@ -101,7 +101,7 @@ func TestRefreshPreservesFeedbackCutoff(t *testing.T) {
 		return base.RoundTrip(q)
 	})
 	t.Setenv("TEST_READBACK", "fixture")
-	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", CandidateSHA: "candidate", Branch: "feature", Publish: true,
+	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", BaseSHA: "target", CandidateSHA: "candidate", Branch: "feature", Publish: true,
 		Publication: &contract.Publication{ObservedAt: "2025-01-01T00:00:00Z", Ready: true, MRIID: 11, UserID: 7, TargetSHA: "target", CandidateSHA: "candidate", MRURL: "https://gitlab.fixture/mr/11"},
 		Gates:       map[string]contract.Gate{"publication": {SHA: "candidate"}, "code": {SHA: "candidate"}}}
 	r.Profile.GitLab = &contract.GitLab{ReviewerIDs: []int{12}, Feedback: contract.FeedbackPolicy{Mode: "trusted"}, BaseURL: "https://gitlab.fixture", ProjectID: 42, TargetBranch: "main", PipelineKind: "branch", RequiredJobs: []string{"unit"}, AuthEnv: "TEST_READBACK"}

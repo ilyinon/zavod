@@ -88,7 +88,7 @@ func TestRemoteRefreshKeepsEvidenceAndBudgets(t *testing.T) {
 	rt := &readbackTransport{}
 	s.Engine.Publication.HTTP.Transport = rt
 	t.Setenv("TEST_READBACK", "fixture")
-	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", CandidateSHA: "candidate", Branch: "feature", Publish: true,
+	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", BaseSHA: "target", CandidateSHA: "candidate", Branch: "feature", Publish: true,
 		Publication: &contract.Publication{CandidateSHA: "candidate", Ready: true, MRIID: 11, UserID: 7, TargetSHA: "target"},
 		Gates:       map[string]contract.Gate{"checks": {Target: "previous-session", SHA: "candidate"}, "code": {SHA: "candidate"}, "publication": {SHA: "candidate"}},
 		Budgets:     map[string]contract.Budget{"code_rounds": {Consumed: 2, Limit: 3}}}
@@ -139,7 +139,7 @@ func feedbackFixture(t *testing.T, auto bool, mode string) {
 	rt := &readbackTransport{}
 	s.Engine.Publication.HTTP.Transport = rt
 	t.Setenv("TEST_READBACK", "fixture")
-	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", CandidateSHA: "candidate", Branch: "feature", Publish: true,
+	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", BaseSHA: "target", CandidateSHA: "candidate", Branch: "feature", Publish: true,
 		Publication: &contract.Publication{CandidateSHA: "candidate", Ready: true, MRIID: 11, UserID: 7, TargetSHA: "target"},
 		Gates:       map[string]contract.Gate{"checks": {}, "code": {}, "publication": {}, "plan": {}}}
 	r.Profile.GitLab = &contract.GitLab{BaseURL: "https://gitlab.fixture", ProjectID: 42, TargetBranch: "main", AuthEnv: "TEST_READBACK", ReviewerIDs: []int{12}, WatchSeconds: 15, Feedback: contract.FeedbackPolicy{Mode: mode}}

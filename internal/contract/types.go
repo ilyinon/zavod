@@ -78,11 +78,12 @@ type Artifact struct {
 	Size  int64  `json:"size"`
 }
 type Gate struct {
-	Kind       string   `json:"kind"`
-	Target     string   `json:"target"`
-	SHA        string   `json:"sha"`
-	Artifacts  []string `json:"artifact_ids"`
-	ObservedAt string   `json:"observed_at"`
+	ReviewedNotes string   `json:"reviewed_notes,omitempty"`
+	Kind          string   `json:"kind"`
+	Target        string   `json:"target"`
+	SHA           string   `json:"sha"`
+	Artifacts     []string `json:"artifact_ids"`
+	ObservedAt    string   `json:"observed_at"`
 }
 type Ref struct {
 	Path   string `json:"path"`

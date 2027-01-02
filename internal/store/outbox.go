@@ -77,6 +77,7 @@ func (s *Store) NextJira(ctx context.Context) (JiraEvent, error) {
 var ErrJiraSuperseded = errors.New("newer issue run")
 
 // The FIFO insertion order covers manual runs, batches and explicit requeues.
+// Members of the same workspace share one Jira owner, the lead.
 // A later cancellation must not silently give an older MR control of Jira.
 func jiraSuperseded(ctx context.Context, q queryRow, e JiraEvent) (bool, error) {
 	switch e.Kind {
@@ -88,6 +89,10 @@ func jiraSuperseded(ctx context.Context, q queryRow, e JiraEvent) (bool, error) 
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM runs AS old JOIN runs AS next ON next.rowid > old.rowid
  WHERE old.id=?
+ AND NOT (json_type(CAST(old.data AS TEXT),'$.member') IS 'object'
+ AND json_type(CAST(next.data AS TEXT),'$.member') IS 'object'
+ AND coalesce(json_extract(CAST(old.data AS TEXT),'$.batch_id'),'')<>''
+ AND json_extract(CAST(old.data AS TEXT),'$.batch_id') IS json_extract(CAST(next.data AS TEXT),'$.batch_id'))
  AND rtrim(json_extract(CAST(next.data AS TEXT),'$.profile.sources.jira.url'),'/')=rtrim(json_extract(CAST(old.data AS TEXT),'$.profile.sources.jira.url'),'/')
  AND json_extract(CAST(next.data AS TEXT),'$.documents[0].id')=json_extract(CAST(old.data AS TEXT),'$.documents[0].id'))`, e.RunID).Scan(&newer)
 	return newer, err

@@ -163,6 +163,9 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 	if err := workspace.Clean(ctx, filepath.Join(c.Store.RunDir(r.ID), "work"), r.CandidateSHA, r.Branch); err != nil {
 		return err
 	}
+	if _, err := workspace.Git(ctx, filepath.Join(c.Store.RunDir(r.ID), "work"), "merge-base", "--is-ancestor", r.BaseSHA, r.CandidateSHA); err != nil {
+		return contract.Fail("evidence_stale", "Candidate does not descend from the reviewed base")
+	}
 	remoteAPI := c.backend(g)
 	userID, repoURL, err := remoteAPI.identity(ctx, g)
 	if err != nil {
@@ -183,8 +186,8 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 	if err != nil {
 		return err
 	}
-	if g.SyncTarget && target != r.BaseSHA {
-		return contract.Fail("evidence_stale", "target moved before push")
+	if err := c.reviewedBase(ctx, r, target); err != nil {
+		return err
 	}
 	if p.TargetSHA != "" && target != p.TargetSHA && g.TargetPolicy == "require_same_target" {
 		return fmt.Errorf("target изменился")
@@ -245,26 +248,33 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 	if err = c.save(ctx, r.ID, p); err != nil {
 		return err
 	}
-	if remote != r.CandidateSHA {
-		if p.MRIID != 0 {
-			prior := r
-			prior.CandidateSHA = remote
-			if err = c.ensureDraft(ctx, prior, p); err != nil {
+	// An unchanged workspace peer can have its own new review requests.
+	// Drain them while still in Draft, even if no push is needed.
+	if p.MRIID != 0 && (remote != r.CandidateSHA || r.Member != nil) {
+		prior := r
+		prior.CandidateSHA = remote
+		if err = c.ensureDraft(ctx, prior, p); err != nil {
+			return err
+		}
+		if len(g.ReviewerIDs) > 0 {
+			old := *p
+			old.CandidateSHA = remote
+			if remote != r.CandidateSHA {
+				old.DeliveredAt = p.PriorDelivery
+			}
+			prior.Publication = &old
+			notes, err := c.feedback(ctx, prior, true)
+			if err != nil {
 				return err
 			}
-			if len(g.ReviewerIDs) > 0 {
-				old := *p
-				old.CandidateSHA = remote
-				old.DeliveredAt = p.PriorDelivery
-				prior.Publication = &old
-				notes, err := c.feedback(ctx, prior, true)
-				if err != nil {
-					return err
-				}
-				if len(notes) > 0 {
-					return &FeedbackChanged{Notes: notes}
-				}
+			if len(notes) > 0 {
+				return &FeedbackChanged{Notes: notes}
 			}
+		}
+	}
+	if remote != r.CandidateSHA {
+		if err := c.checkTarget(ctx, g, target); err != nil {
+			return err
 		}
 		env, err := gitEnvironment(c.Store.RunDir(r.ID), g)
 		if err != nil {
@@ -412,6 +422,9 @@ func (c *Client) checkTarget(ctx context.Context, g *contract.GitLab, expected s
 
 func (c *Client) recheckRefs(ctx context.Context, r contract.Run) (MR, error) {
 	g, p := r.Profile.Forge(), r.Publication
+	if err := c.reviewedBase(ctx, r, p.TargetSHA); err != nil {
+		return MR{}, err
+	}
 	if err := c.checkTarget(ctx, g, p.TargetSHA); err != nil {
 		return MR{}, err
 	}
@@ -511,7 +524,7 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 	if err != nil {
 		return false, err
 	}
-	if target == "" || g.SyncTarget && target != r.BaseSHA || target != p.TargetSHA && (!canWrite || g.TargetPolicy == "require_same_target") {
+	if target != p.TargetSHA && (!canWrite || g.TargetPolicy == "require_same_target") {
 		p.StaleReason = "target изменился"
 		if !r.RefreshOnly {
 			if err = c.save(ctx, r.ID, p); err != nil {
@@ -519,6 +532,9 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 			}
 		}
 		return false, contract.Fail("evidence_stale", p.StaleReason)
+	}
+	if err := c.reviewedBase(ctx, r, target); err != nil {
+		return false, err
 	}
 	p.Evidence = nil
 	p.Outcome = "pending"
