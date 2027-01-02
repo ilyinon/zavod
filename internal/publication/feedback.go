@@ -68,10 +68,34 @@ const (
 // Only an authorized current command or a narrow, current repair request
 // can reopen a run. Ambiguous comments go to manual review.
 func (c *Client) Feedback(ctx context.Context, r contract.Run) ([]contract.Note, error) {
-	return c.feedback(ctx, r, false)
+	return c.feedback(ctx, r, pollNotes)
 }
 
-func (c *Client) feedback(ctx context.Context, r contract.Run, beforePush bool) ([]contract.Note, error) {
+type feedbackRead int
+
+const (
+	pollNotes feedbackRead = iota
+	beforePush
+	beforeDelivery
+)
+
+// Read the current head even on the first delivery, when no previous
+// publication exists. Only actionable comments or a full page need draining.
+func (c *Client) checkFeedback(ctx context.Context, r contract.Run) error {
+	if r.RefreshOnly || r.Publication == nil || r.Publication.MRIID == 0 || len(r.Profile.Forge().ReviewerIDs) == 0 {
+		return nil
+	}
+	notes, err := c.feedback(ctx, r, beforeDelivery)
+	if err != nil {
+		return err
+	}
+	if len(notes) >= feedbackBatchSize || slices.ContainsFunc(notes, func(n contract.Note) bool { return !n.Suggestion }) {
+		return &FeedbackChanged{RunID: r.ID, Notes: notes}
+	}
+	return nil
+}
+
+func (c *Client) feedback(ctx context.Context, r contract.Run, mode feedbackRead) ([]contract.Note, error) {
 	p, g := r.Publication, r.Profile.Forge()
 	if p == nil || g == nil || len(g.ReviewerIDs) == 0 || r.CandidateSHA == "" || p.CandidateSHA != r.CandidateSHA {
 		return nil, fmt.Errorf("feedback disabled or stale")
@@ -80,7 +104,7 @@ func (c *Client) feedback(ctx context.Context, r contract.Run, beforePush bool) 
 	if err != nil {
 		return nil, err
 	}
-	if beforePush && !mr.Draft {
+	if mode == beforePush && !mr.Draft {
 		return nil, contract.Fail("evidence_stale", "MR left Draft before push")
 	}
 	threads, err := c.backend(g).threads(ctx, g, p.MRIID)
@@ -179,13 +203,13 @@ func (c *Client) feedback(ctx context.Context, r contract.Run, beforePush bool) 
 		delay = 120
 	}
 	if delay > 0 && !latest.IsZero() && time.Since(latest) < time.Duration(delay)*time.Second {
-		if beforePush {
-			return nil, &FeedbackChanged{RetryAt: latest.Add(time.Duration(delay) * time.Second).UnixMilli()}
+		if mode != pollNotes {
+			return nil, &FeedbackChanged{RunID: r.ID, RetryAt: latest.Add(time.Duration(delay) * time.Second).UnixMilli()}
 		}
 		return nil, contract.Fail("no_feedback", "Waiting for review batch")
 	}
 	if len(notes) == 0 {
-		if beforePush {
+		if mode != pollNotes {
 			return nil, nil
 		}
 		return nil, contract.Fail("no_feedback", "No new authorized feedback for this SHA")
@@ -204,13 +228,14 @@ func (c *Client) feedback(ctx context.Context, r contract.Run, beforePush bool) 
 	return notes, nil
 }
 
-// FeedbackChanged stops publication before the previous head is replaced.
+// FeedbackChanged holds publication until the current discussions have been processed.
 type FeedbackChanged struct {
+	RunID   string
 	Notes   []contract.Note
 	RetryAt int64
 }
 
-func (*FeedbackChanged) Error() string { return "Review discussions changed before push" }
+func (*FeedbackChanged) Error() string { return "Review discussions changed before delivery" }
 
 // ApplyFeedback runs inside the same transaction that invalidates local gates.
 // Every pending version remains visible to the author and adjudicator.

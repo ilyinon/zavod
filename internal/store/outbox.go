@@ -25,7 +25,8 @@ func enqueueJira(ctx context.Context, tx *sql.Tx, r contract.Run) error {
 	add := func(kind, ref string) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO jira_outbox(run_id,kind,ref) VALUES(?,?,?) ON CONFLICT(run_id,kind,ref)
  DO UPDATE SET state='pending',detail='',next_at=0
- WHERE state='skipped' AND detail='superseded'`, r.ID, kind, ref)
+ WHERE state='skipped' AND (detail='superseded'
+ OR (kind IN ('review','done') AND detail='closed without merge'))`, r.ID, kind, ref)
 		return err
 	}
 	// A cancelled run may resume past implementation. Revive an existing

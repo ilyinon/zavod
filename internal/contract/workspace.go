@@ -28,6 +28,7 @@ type WorkspaceChecks struct {
 	Integration   []string `json:"integration"`
 }
 type WorkspaceRun struct {
+	RecoveryBlocks  map[string]string `json:"recovery_blocks,omitempty"`
 	ClosedMRs       map[string]bool   `json:"closed_mrs,omitempty"`
 	SuspendedStatus string            `json:"suspended_status,omitempty"`
 	BlockedSets     map[string]string `json:"blocked_sets,omitempty"`
@@ -39,6 +40,16 @@ type WorkspaceRun struct {
 	Verified        string            `json:"verified_set,omitempty"`
 	Message         string            `json:"message,omitempty"`
 }
+
+// Older controllers stored only closed peers.
+func (w *WorkspaceRun) Recovering() bool {
+	return w.Status == "reopening" || w.SuspendedStatus == "reopening" || len(w.ClosedMRs) > 0 || len(w.RecoveryBlocks) > 0
+}
+
+func (w *WorkspaceRun) RecoveryBlocked(name string) bool {
+	return w.ClosedMRs[name] || w.RecoveryBlocks[name] != ""
+}
+
 type WorkspaceSuspension struct {
 	Status string `json:"status"`
 	Stop   *Stop  `json:"stop,omitempty"`

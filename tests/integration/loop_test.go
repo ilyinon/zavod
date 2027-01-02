@@ -212,7 +212,7 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 				panic(err)
 			}
 		}
-		if revert {
+		if revert || strings.Contains(string(prompt), "fixture_reintroduce_bad") {
 			if err = os.WriteFile(filepath.Join(root, "implemented.txt"), []byte("temporary\n"), 0644); err != nil {
 				panic(err)
 			}

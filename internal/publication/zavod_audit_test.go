@@ -148,3 +148,38 @@ func TestSecondPageAndRetries(t *testing.T) {
 		t.Fatalf("second page: %+v %v", r.Publication, err)
 	}
 }
+
+func TestGitLabPaginationHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		header, value string
+		invalid       bool
+	}{
+		{"X-Per-Page", "1", false},
+		{"X-Next-Page", "2", false},
+		{"X-Total", "2", false},
+		{"X-Next-Page", "3", true},
+		{"X-Page", "2", true},
+		{"X-Total", "0", true},
+	} {
+		t.Run(tc.header+"="+tc.value, func(t *testing.T) {
+			c, r, _, _ := fixtureClient(t, false)
+			c.HTTP.Transport = fixtureTransport(func(q *http.Request) (*http.Response, error) {
+				if q.URL.Query().Get("page") == "2" {
+					return auditReply(t, []int{2})
+				}
+				resp, err := auditReply(t, []int{1})
+				resp.Header.Set(tc.header, tc.value)
+				return resp, err
+			})
+			got, err := pages[int](t.Context(), c, r.Profile.GitLab, "/jobs")
+			if tc.invalid {
+				var fail *contract.Error
+				if !errors.As(err, &fail) || fail.Code != "ci_transient" || got != nil {
+					t.Fatal("accepted incomplete result", got, err)
+				}
+			} else if err != nil || len(got) != 2 || got[0] != 1 || got[1] != 2 {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}

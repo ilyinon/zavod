@@ -1,12 +1,15 @@
 package run
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"reviewloop/internal/contract"
+	"reviewloop/internal/workspace"
 )
 
 // A note version is a separate claim that the requested change is
@@ -132,4 +135,101 @@ func disposition(r *contract.Run, f contract.Finding, d contract.Decision, proof
 	}
 	r.Ledger[f.ID] = v
 	return block
+}
+
+// A later commit can restore a defective tree even if the reviewer does
+// not report it again. For MR feedback the bad head predates the first
+// adjudication, so use the SHA on the request, not the first repair SHA.
+func (e *Engine) revertedFixes(ctx context.Context, r contract.Run) ([]string, error) {
+	var ids []string
+	dir := filepath.Join(e.Store.RunDir(r.ID), "work")
+	for id, v := range r.Ledger {
+		if v.Stage != "code_review" || v.LastTarget == r.CandidateSHA || !(v.Status == "verified_fixed" || v.Pending() && v.Decision.Verdict == "disproved") {
+			continue
+		}
+		original := v.FirstTarget
+		if v.Finding.Reviewer == "mr_feedback" {
+			for _, note := range r.Notes {
+				if noteID(note) == id {
+					original = note.SHA
+					break
+				}
+			}
+		}
+		if original == "" || original == v.LastTarget {
+			continue
+		}
+		// Prefer the files cited as proof when they actually changed. A
+		// diff-only disposition still has the whole Git tree as evidence.
+		var paths []string
+		for _, ref := range v.Decision.Refs {
+			if path, ok := strings.CutPrefix(ref.Path, "head/"); ok && filepath.IsLocal(path) {
+				paths = append(paths, ":(literal)"+path)
+			}
+		}
+		differs := func(sha string) (bool, error) {
+			args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", original, sha, "--"}
+			out, err := workspace.Git(ctx, dir, append(args, paths...)...)
+			return out != "", err
+		}
+		if len(paths) > 0 {
+			changed, err := differs(v.LastTarget)
+			if err != nil {
+				return nil, err
+			}
+			if !changed {
+				paths = nil
+			}
+		}
+		changed, err := differs(r.CandidateSHA)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+// Keep the previous evidence until a new disposition is committed. Only
+// one automatic repair is allowed on a repeatedly restored snapshot.
+func (e *Engine) reopenFixes(ctx context.Context, r contract.Run, ids []string) error {
+	return e.update(ctx, r, func(cur *contract.Run) error {
+		if cur.Phase != "code_review" || cur.CandidateSHA != r.CandidateSHA {
+			return context.Canceled
+		}
+		var findings []contract.Finding
+		retry := false
+		for _, id := range ids {
+			v := cur.Ledger[id]
+			if !v.Pending() {
+				cur.Reopened++
+				retry = true
+			}
+			v.Status = "open"
+			cur.Ledger[id] = v
+			findings = append(findings, v.Finding)
+			for i, n := range cur.Notes {
+				if noteID(n) == id {
+					cur.Notes[i].Pending = true
+				}
+			}
+		}
+		delete(cur.Gates, "code")
+		cur.Phase = "implement"
+		cur.CodeRound = 0
+		data, err := json.Marshal(findings)
+		if err != nil {
+			return err
+		}
+		cur.FeedbackSource = "review"
+		cur.Feedback = "Previously fixed defects returned. Restore the fixes and cover them with tests.\n" + string(data)
+		if !retry {
+			cur.Status = "attention_required"
+			cur.Stop = &contract.Stop{Category: "clarification_required", Message: "Повторная попытка вернула прежний дефект. Проверьте исправление и уточните задачу."}
+		}
+		return nil
+	})
 }
