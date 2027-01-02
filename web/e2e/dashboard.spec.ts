@@ -5,22 +5,13 @@ test("real controller, plan approval, graph and verified local result", async ({
 }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto("/");
+  await page.goto("/#project/archive");
   await expect(
     page.getByRole("heading", { name: "BROWSER-1", exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Одобрить план", exact: true }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Новый запуск" }).click();
-  const create = page.getByRole("dialog");
-  await expect(create.getByRole("combobox", { name: "Режим ревью" })).toHaveValue("strict");
-  const bugfix = create.getByRole("checkbox", { name: /Исправление ошибки/ });
-  await expect(bugfix).not.toBeChecked();
-  await bugfix.check();
-  await expect(bugfix).toBeChecked();
-  await create.getByRole("button", { name: "Закрыть" }).click();
-
   const detailsToggle = page.getByRole("button", { name: "Детали", exact: true });
   await expect(detailsToggle).toHaveAttribute("aria-expanded", "false");
   const modeToggle = page.getByRole("button", { name: "Режим ревью · Строгий" });
@@ -154,7 +145,7 @@ test("long review findings stay collapsed and readable on a narrow screen", asyn
     evidence: "Проверено на фикстуре.",
     suggested_fix: "Проверить форму ответа.",
   };
-  await page.route("**/api/v1/snapshot", async (route) => {
+  await page.route("**/api/v1/projects/archive/snapshot", async (route) => {
     const response = await route.fetch();
     const snapshot = await response.json();
     snapshot.runs[0].findings = [finding];
@@ -176,13 +167,13 @@ test("long review findings stay collapsed and readable on a narrow screen", asyn
     });
     await route.fulfill({ response, json: graph });
   });
-  await page.goto("/");
+  await page.goto("/#project/archive");
   const runNavigation = page.getByRole("button", { name: /^Запуски/ });
   await expect(runNavigation).toHaveAttribute("aria-expanded", "false");
   await runNavigation.click();
-  await expect(page.getByRole("button", { name: "Новый запуск" })).toBeVisible();
+  await expect(page.getByRole("searchbox", {name:"Поиск по задачам"})).toBeVisible();
   await runNavigation.click();
-  await expect(page.getByRole("button", { name: "Новый запуск" })).toBeHidden();
+  await expect(page.getByRole("searchbox", {name:"Поиск по задачам"})).toBeHidden();
   const findings = page.locator(".findings-group");
   await expect(findings.locator("summary")).toBeVisible();
   const item = findings.getByRole("button", { name: new RegExp(title) });
@@ -210,7 +201,7 @@ test("active work shows its objective and follows new tool events", async ({ pag
     attempt_limit: 3,
     started_at: new Date().toISOString(),
   };
-  await page.route("**/api/v1/snapshot", async (route) => {
+  await page.route("**/api/v1/projects/archive/snapshot", async (route) => {
     const response = await route.fetch();
     const snapshot = await response.json();
     Object.assign(snapshot.runs[0], {
@@ -240,7 +231,7 @@ test("active work shows its objective and follows new tool events", async ({ pag
       : { type: "item.started", item: { ...command, status: "in_progress" } };
     return route.fulfill({ json: { content: JSON.stringify(event), size: 1, updated_at: new Date().toISOString() } });
   });
-  await page.goto("/");
+  await page.goto("/#project/archive");
   const current = page.locator(".run-current");
   await expect(current.getByText("Реализация", { exact: true })).toBeVisible();
   await expect(current.getByRole("button", { name: /Реализация/ })).toHaveCount(0);
@@ -262,7 +253,7 @@ test("budget stop links to the finding that sent the run back", async ({ page })
     severity: "minor", origin: "introduced", reviewer: "review_correctness",
     location: "adapter.go:20", scenario: "Причина теряется.",
   };
-  await page.route("**/api/v1/snapshot", async (route) => {
+  await page.route("**/api/v1/projects/archive/snapshot", async (route) => {
     const response = await route.fetch();
     const snapshot = await response.json();
     const run = snapshot.runs[0];
@@ -288,7 +279,7 @@ test("budget stop links to the finding that sent the run back", async ({ page })
     });
     await route.fulfill({ response, json: graph });
   });
-  await page.goto("/");
+  await page.goto("/#project/archive");
   await expect(page.getByRole("heading", { name: "Лимит исчерпан · Ревью кода" })).toBeVisible();
   await expect(page.getByText(/Раунд исправлений 4 не начался/)).toBeVisible();
   const reason = page.getByRole("region", { name: "Причина доработки" });
@@ -312,7 +303,7 @@ test("exhausted budgets show live totals and submit together", async ({ page }) 
     attempts: 3,
     attempt_limit: 3,
   };
-  await page.route("**/api/v1/snapshot", async (route) => {
+  await page.route("**/api/v1/projects/archive/snapshot", async (route) => {
     const response = await route.fetch();
     const snapshot = await response.json();
     Object.assign(snapshot.runs[0], {
@@ -341,7 +332,7 @@ test("exhausted budgets show live totals and submit together", async ({ page }) 
     submitted.push(route.request().postDataJSON());
     await route.fulfill({ json: { accepted: true } });
   });
-  await page.goto("/");
+  await page.goto("/#project/archive");
   await page.getByRole("button", { name: "Расширить бюджет", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Расширить бюджет" });
   await expect(dialog.getByRole("group")).toHaveCount(5);
@@ -379,30 +370,26 @@ test("exhausted budgets show live totals and submit together", async ({ page }) 
   ]);
 });
 
-test("project modes isolate inputs and require explicit workspace publication", async ({page}) => {
+test("configure a project without a task or a launch", async ({page}) => {
   await page.goto("/");
-  await page.getByRole("button", {name:"Новый запуск"}).click();
+  await page.getByRole("button", {name:"Создать проект"}).click();
   const form = page.getByRole("dialog");
-  await form.getByLabel("Импортировать GitHub Issue").check();
-  await expect(form.getByLabel("Номер Issue")).toBeVisible();
+  await expect(form.getByLabel("Ключ задачи")).toHaveCount(0);
+  await expect(form.getByRole("button", {name:"Запустить"})).toHaveCount(0);
+  await form.getByLabel("Название проекта").fill("Backend");
   await form.getByRole("button", {name:/Project/}).click();
-  await expect(form.getByText(/загружены по ключу Jira/)).toBeVisible();
-  await expect(form.getByLabel("Номер Issue")).toHaveCount(0);
+  await expect(form.getByLabel("Профиль проекта с Jira")).toBeVisible();
   await form.getByRole("button", {name:/Workspace/}).click();
-  await form.getByLabel("Манифест Workspace").setInputFiles({
-    name:"manifest.json",mimeType:"application/json",
-    buffer:Buffer.from(JSON.stringify({key:"WS-1",publish:true,sources:{},components:[{name:"api"},{name:"web"}]})),
-  });
-  await expect(form.getByText("api · web")).toBeVisible();
-  await expect(form.getByLabel(/Разрешить публикацию/)).not.toBeChecked();
-  await page.route("**/api/v1/workspaces", route=>route.fulfill({status:400,json:{message:"test rejected"}}));
-  const posted=page.waitForRequest("**/api/v1/workspaces");
-  await form.getByRole("button", {name:"Запустить Workspace"}).click();
-  expect((await posted).postDataJSON()).toMatchObject({key:"WS-1",publish:false});
+  await expect(form.getByLabel("Репозиторий", {exact:true})).toHaveCount(0);
+  await expect(form.getByLabel("Манифест Workspace")).toBeVisible();
+  await expect(form.getByLabel(/Разрешить публикацию/)).toHaveCount(0);
+  await form.getByRole("button", {name:/Local/}).click();
+  await expect(form.getByLabel("Название проекта")).toHaveValue("Backend");
+  await expect(form.getByLabel("Базовая ветка")).toHaveValue("HEAD");
 });
 
 test("workspace graph shows dependencies, the plan and CI for each MR", async ({page})=>{
-  await page.route("**/api/v1/snapshot", async route => {
+  await page.route("**/api/v1/projects/archive/snapshot", async route => {
     const response = await route.fetch();
     const snapshot = await response.json();
     const base = snapshot.runs[0];
@@ -421,7 +408,7 @@ test("workspace graph shows dependencies, the plan and CI for each MR", async ({
     }];
     await route.fulfill({ response, json: snapshot });
   });
-  await page.goto("/");
+  await page.goto("/#project/archive");
   const group = page.getByRole("region", { name:"Граф Workspace" });
   await group.getByText("Общий план и проверки").click();
   await expect(group.getByText("После api", {exact: true})).toHaveCount(2);
@@ -432,13 +419,56 @@ test("workspace graph shows dependencies, the plan and CI for each MR", async ({
   expect(await page.evaluate(()=>document.body.scrollWidth)).toBeLessThanOrEqual(390);
 });
 
-test("model settings persist, keep the draft and select the active model without JSON", async ({page}) => {
+test("start a saved task and return to its plan through the project list", async ({page}) => {
+  const {runs} = await (await page.request.get("/api/v1/snapshot")).json();
+  const {repo, profile} = runs[0];
   await page.goto("/");
-  await page.getByRole("button", { name: "Новый запуск" }).click();
-  const run = page.getByRole("dialog", {name:"Новый запуск"});
-  await run.getByLabel("Ключ задачи").fill("MODEL-1");
-  await run.getByLabel("Репозиторий", {exact:true}).fill("/example/go");
-  await run.getByLabel("Задача", {exact:true}).fill("Keep the draft");
+  await page.getByRole("button", {name:"Создать проект"}).click();
+  const form = page.getByRole("dialog");
+  await form.getByLabel("Название проекта").fill("Plan approval");
+  await form.getByLabel("Репозиторий", {exact:true}).fill(repo);
+  await form.locator("summary").click();
+  await form.getByLabel("Файл профиля JSON").setInputFiles({
+    name:"fixture.json", mimeType:"application/json", buffer: Buffer.from(JSON.stringify(profile)),
+  });
+  await form.getByRole("button", {name:"Сохранить проект"}).click();
+  await page.getByRole("button", {name:"Создать первую задачу"}).click();
+  await form.getByLabel("Ключ задачи").fill("PLAN-2");
+  await form.getByLabel("Описание задачи").fill("Добавить implemented.txt");
+  await form.getByRole("button", {name:"Создать задачу"}).click();
+  await expect(page.getByLabel(/Разрешить публикацию/)).not.toBeChecked();
+  await page.getByRole("button", {name:"Запустить", exact:true}).click();
+  await expect(page.getByRole("heading", {name:"PLAN-2",exact:true})).toBeVisible();
+  await page.getByRole("link", {name:"Все проекты"}).click();
+  await page.getByRole("link", {name:/Plan approval/}).click();
+  await expect(page.getByRole("button", {name:"Одобрить план",exact:true})).toBeVisible({timeout:15000});
+  await expect(page.getByText("BROWSER-1", {exact:true})).toHaveCount(0);
+});
+
+test("project drafts persist without starting agents and use the active model only on start", async ({page}) => {
+  const allRuns = async () => (await (await page.request.get("/api/v1/snapshot")).json()).runs;
+  const before = await allRuns();
+  await page.goto("/");
+  await expect(page.getByRole("heading", {name:"Проекты", exact:true})).toBeVisible();
+  await expect(page.getByText("BROWSER-1", {exact:true})).toHaveCount(0);
+  await page.getByRole("button", {name:"Создать проект"}).click();
+  const form = page.getByRole("dialog");
+  await form.getByLabel("Название проекта").fill("Demo project");
+  await form.getByLabel("Репозиторий", {exact:true}).fill(before[0].repo);
+  await form.getByRole("button", {name:"Сохранить проект"}).click();
+  await expect(page.getByText("Пока нет задач")).toBeVisible();
+  await page.getByRole("button",{name:"Новая задача"}).click();
+  await form.getByLabel("Ключ задачи").fill("MODEL-1");
+  await form.getByLabel("Описание задачи").fill("Keep the draft");
+  await form.getByRole("button",{name:"Создать задачу"}).click();
+  const run = page.locator(".task-draft");
+  await expect(run.getByRole("heading",{name:"MODEL-1"})).toBeVisible();
+  await page.reload();
+  await expect(run.getByText("Keep the draft")).toBeVisible();
+  await expect(page.getByText("BROWSER-1", {exact:true})).toHaveCount(0);
+  expect(await allRuns()).toHaveLength(before.length);
+  await expect(run.getByRole("combobox", {name:"Режим ревью"})).toHaveValue("strict");
+  await expect(run.getByRole("button",{name:"Запустить"})).toBeDisabled();
   await run.getByRole("button", {name:"Подключить модель"}).click();
   const settings = page.getByRole("dialog", {name:"Настройки моделей"});
   await expect(settings.getByText("codex login")).toBeVisible();
@@ -448,16 +478,16 @@ test("model settings persist, keep the draft and select the active model without
   await expect(settings.getByLabel("ID модели")).toHaveValue("qwen-local");
   await settings.getByRole("button", {name:"Сохранить и включить"}).click();
   await expect(settings).toBeHidden();
-  await expect(run.getByLabel("Задача", {exact:true})).toHaveValue("Keep the draft");
+  await expect(run.getByText("Keep the draft")).toBeVisible();
   const picker = run.getByRole("combobox", {name:"Модель",exact:true});
   await expect(picker.locator("option:checked")).toContainText("qwen-local");
   const id = await picker.inputValue();
   expect(id).toHaveLength(64);
-  await page.route("**/api/v1/runs", route => route.fulfill({status:400,json:{message:"fixture"}}));
-  const request = page.waitForRequest("**/api/v1/runs");
+  await page.route("**/api/v1/projects/*/tasks/*/start", route => route.fulfill({status:400,json:{message:"fixture"}}));
+  const request = page.waitForRequest("**/api/v1/projects/*/tasks/*/start");
   await run.getByRole("button", {name:"Запустить", exact:true}).click();
   const input = (await request).postDataJSON();
-  expect(input).toMatchObject({saved_model_id:id,task_text:"Keep the draft",publish:false});
+  expect(input).toMatchObject({saved_model_id:id,review_mode:"strict",publish:false});
   expect(input).not.toHaveProperty("profile");
   await page.reload();
   await page.getByRole("button", {name:"Настройки моделей"}).click();
@@ -466,7 +496,10 @@ test("model settings persist, keep the draft and select the active model without
   await settings.getByRole("button", {name:"Сохранить и включить"}).click();
   await expect(settings.locator(".saved-model").filter({hasText:"second"})).toContainText("Активна");
   await settings.getByRole("button", {name:"Закрыть"}).click();
-  await page.getByRole("button", {name:"Новый запуск"}).click();
+  // Keep the open draft pinned, then pick up the new default on reopen.
+  await expect(picker.locator("option:checked")).toContainText("qwen-local");
+  await page.getByRole("link", {name:"Все проекты"}).click();
+  await page.getByRole("link", {name:/Demo project/}).click();
   await expect(picker.locator("option:checked")).toContainText("second");
   await picker.selectOption(id);
   await expect(picker.locator("option:checked")).toContainText("qwen-local");
@@ -474,4 +507,9 @@ test("model settings persist, keep the draft and select the active model without
   await settings.getByRole("button", {name:/Удалить second/}).click();
   await settings.getByRole("button", {name:/Удалить qwen-local/}).click();
   await expect(settings.locator(".saved-model")).toHaveCount(0);
+  await settings.getByRole("button",{name:"Закрыть"}).click();
+  await expect(run.getByRole("button",{name:"Запустить"})).toBeDisabled();
+  await page.setViewportSize({width:375,height:810});
+  await expect(page.getByRole("button",{name:/^Задачи/})).toBeVisible();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
 });

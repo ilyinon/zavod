@@ -96,7 +96,15 @@ export type Batch = {
   parallelism: number;
   run_ids: string[];
 };
-export type Snapshot = { sequence: number; runs: Run[]; batches: Batch[] };
+export type Project = {
+  id: string; name: string; mode: "local" | "project" | "workspace";
+  repo?: string; base?: string; components?: string[]; jira: boolean;
+  forge?: "GitHub" | "GitLab"; has_profile: boolean; regression: boolean; task_count: number;
+};
+export type ProjectTask = {
+  id: string; key: string; task_text?: string; github_issue?: number; run_id?: string; batch_id?: string;
+};
+export type Snapshot = { tasks?: ProjectTask[]; sequence: number; runs: Run[]; batches: Batch[] };
 export type Event = {
   sequence: number;
   type: string;

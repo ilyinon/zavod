@@ -22,11 +22,12 @@ function title(m: Model) {
   return m.model === "auto" ? "ChatGPT · выбор Codex" : m.model + " · ChatGPT";
 }
 
-export function ModelPicker({ entries, value, select, configure }: {
+export function ModelPicker({ entries, value, select, configure, allowProfile }: {
   entries: Entry[];
   value: string;
   select: (id: string) => void;
   configure: () => void;
+  allowProfile: boolean;
 }) {
   return <div className="model-picker">
     <label>Модель
@@ -35,7 +36,7 @@ export function ModelPicker({ entries, value, select, configure }: {
         {entries.map(m => <option key={m.id} value={m.id}>
           {title(m)}{m.active ? " · по умолчанию" : ""}
         </option>)}
-        <option value="">Из профиля проекта</option>
+        <option value="" disabled={!allowProfile}>{allowProfile ? "Из профиля проекта" : "Выбери модель"}</option>
       </select>
     </label>
     <button type="button" onClick={configure}>{entries.length ? "Настроить" : "Подключить модель"}</button>
