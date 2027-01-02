@@ -194,6 +194,29 @@ func (s *Service) Create(ctx context.Context, input contract.CreateRun) (contrac
 	if old != nil {
 		return *old, nil
 	}
+	if input.ImportJira || input.Issue != 0 {
+		if input.Task != "" || len(input.Documents) > 0 || input.ImportJira && input.Issue != 0 {
+			return contract.Receipt{}, contract.Fail("invalid_input", "choose exactly one task source")
+		}
+		if err = input.Profile.Validate(input.Publish); err != nil {
+			return contract.Receipt{}, err
+		}
+		if input.ImportJira {
+			if input.Profile.Sources == nil {
+				return contract.Receipt{}, contract.Fail("invalid_input", "missing sources")
+			}
+			input.Documents, err = source.Load(ctx, *input.Profile.Sources, input.Key)
+			if err != nil {
+				return contract.Receipt{}, err
+			}
+			input.Task = input.Documents[0].Body
+		} else {
+			input.Task, err = s.Engine.Publication.Issue(ctx, input.Profile, input.Issue)
+			if err != nil {
+				return contract.Receipt{}, err
+			}
+		}
+	}
 	r, artifacts, err := s.Prepare(ctx, input)
 	if err != nil {
 		return contract.Receipt{}, err
@@ -249,6 +272,9 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 		}
 		if !slices.Contains(r.AllowedActions, a.Action) {
 			return contract.Fail("invalid_transition", "действие недоступно в текущем состоянии")
+		}
+		if r.Member != nil && (a.Action == "revalidate" || a.Action == "answer") {
+			r.Member.Approved = ""
 		}
 		switch a.Action {
 		case "accept":
@@ -642,6 +668,7 @@ func (s *Service) Loop() {
 	s.recoverDrafts()
 	var background sync.WaitGroup
 	background.Go(s.watchFeedback)
+	background.Go(s.workspaceLoop)
 	background.Go(s.retryDrafts)
 	if len(s.Writers) > 0 {
 		background.Go(s.jiraWorker)
@@ -662,6 +689,16 @@ func (s *Service) Loop() {
 		}
 	}
 }
+func sameProject(a, b contract.Run) bool {
+	x, y := a.Profile.Forge(), b.Profile.Forge()
+	if x == nil || y == nil {
+		return false
+	}
+	if x.GitHub != nil || y.GitHub != nil {
+		return x.GitHub != nil && y.GitHub != nil && strings.EqualFold(x.GitHub.Repository, y.GitHub.Repository)
+	}
+	return strings.TrimSuffix(x.BaseURL, "/") == strings.TrimSuffix(y.BaseURL, "/") && x.ProjectID == y.ProjectID
+}
 func conflicts(a, b contract.Run) bool {
 	if a.ID == b.ID {
 		return false
@@ -670,8 +707,7 @@ func conflicts(a, b contract.Run) bool {
 	if shared && a.Repo == b.Repo {
 		return true
 	}
-	x, y := a.Profile.GitLab, b.Profile.GitLab
-	if shared && x != nil && y != nil && strings.TrimSuffix(x.BaseURL, "/") == strings.TrimSuffix(y.BaseURL, "/") && x.ProjectID == y.ProjectID {
+	if shared && sameProject(a, b) {
 		return true
 	}
 	for _, name := range a.Resources {

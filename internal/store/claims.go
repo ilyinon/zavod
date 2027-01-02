@@ -23,14 +23,14 @@ type queryRow interface {
 // Share admission across manual, batch and scheduled runs, including
 // those created before the scheduler was enabled. Only the scheduler
 // consumes daily capacity and records explicit requeue generations.
-func checkIssue(ctx context.Context, q queryRow, source, issue, exclude string, includeCompleted bool) error {
+func checkIssue(ctx context.Context, q queryRow, source, issue, exclude, group string, includeCompleted bool) error {
 	var exists bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs
  WHERE rtrim(json_extract(CAST(data AS TEXT),'$.profile.sources.jira.url'),'/')=?
- AND json_extract(CAST(data AS TEXT),'$.documents[0].id')=? AND id<>?
+ AND json_extract(CAST(data AS TEXT),'$.documents[0].id')=? AND id<>? AND (?='' OR coalesce(json_extract(CAST(data AS TEXT),'$.batch_id'),'')<>?)
  AND json_extract(CAST(data AS TEXT),'$.status') NOT IN ('cancelled','failed')
  AND (? OR json_extract(CAST(data AS TEXT),'$.status') NOT IN ('delivered','verified_local','already_fixed')))`,
-		strings.TrimRight(source, "/"), issue, exclude, includeCompleted).Scan(&exists)
+		strings.TrimRight(source, "/"), issue, exclude, group, group, includeCompleted).Scan(&exists)
 	if err != nil {
 		return err
 	}
@@ -44,7 +44,11 @@ func checkRunIssue(ctx context.Context, q queryRow, r *contract.Run) error {
 	if r.Profile.Sources == nil || len(r.Documents) == 0 || r.Documents[0].ID == "" {
 		return nil
 	}
-	return checkIssue(ctx, q, r.Profile.Sources.Jira.URL, r.Documents[0].ID, r.ID, false)
+	group := ""
+	if r.Member != nil {
+		group = r.BatchID
+	}
+	return checkIssue(ctx, q, r.Profile.Sources.Jira.URL, r.Documents[0].ID, r.ID, group, false)
 }
 
 func checkClaim(ctx context.Context, q queryRow, c Claim) error {
@@ -55,7 +59,7 @@ func checkClaim(ctx context.Context, q queryRow, c Claim) error {
 	if exists {
 		return ErrClaimed
 	}
-	if err := checkIssue(ctx, q, c.Source, c.Issue, "", c.Generation == 0); err != nil {
+	if err := checkIssue(ctx, q, c.Source, c.Issue, "", "", c.Generation == 0); err != nil {
 		return err
 	}
 	var daily, queued int

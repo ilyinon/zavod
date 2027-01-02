@@ -20,6 +20,9 @@ const reviewCode = "Review the code. Compare the diff and check results with the
 const judgePrompt = `Return one decision per finding_id. Pair confirmed with major and minor with minor. Explain counterargument and evidence. Cite contrary evidence for disproved and a base/ reference for preexisting_unrelated. Use reproduced only for a controller-confirmed failing assertion on head for this finding. ` + referenceRules + "\nFindings and probes:\n"
 
 func roleInstructions(role string) string {
+	if role == "workspace_reviewer" {
+		return "Read only. Read workspace.json and inspect each component directory. Use only read, search and list operations. With a Codex shell use only cat, sed, rg or ls. Never modify files, build or run tests."
+	}
 	if role == "author" {
 		return "Edit only the assigned work tree. The controller commits changes and runs required checks. Report unavailable checks in summary. Reserve blockers for decisions that require user input."
 	}
@@ -58,8 +61,10 @@ func reviewTarget(r contract.Run, plan bool) string {
 }
 
 type jobPolicy struct {
-	signals  review.Signals
-	validate func([]byte) error
+	jointRoot  string
+	redactions []string
+	signals    review.Signals
+	validate   func([]byte) error
 }
 
 func (e *Engine) changedPaths(ctx context.Context, r contract.Run) ([]string, error) {

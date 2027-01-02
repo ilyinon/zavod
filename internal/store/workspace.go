@@ -1,0 +1,143 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"reviewloop/internal/contract"
+)
+
+func (s *Store) WorkspaceIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT id FROM batches WHERE json_extract(CAST(data AS TEXT),'$.workspace.status') NOT IN ('delivered','verified_local')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+func readBatch(ctx context.Context, tx *sql.Tx, id string) (contract.Batch, error) {
+	var b contract.Batch
+	var raw []byte
+	if err := tx.QueryRowContext(ctx, "SELECT data FROM batches WHERE id=?", id).Scan(&raw); err != nil {
+		return b, err
+	}
+	err := json.Unmarshal(raw, &b)
+	return b, err
+}
+func (s *Store) Workspace(ctx context.Context, id string) (contract.Batch, []contract.Run, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return contract.Batch{}, nil, err
+	}
+	defer tx.Rollback()
+	b, err := readBatch(ctx, tx, id)
+	if err != nil {
+		return b, nil, err
+	}
+	if b.Workspace == nil {
+		return b, nil, contract.Fail("invalid_input", "not a workspace")
+	}
+	runs := make([]contract.Run, len(b.RunIDs))
+	for i, key := range b.RunIDs {
+		r, err := readRun(ctx, tx, key)
+		if err != nil {
+			return b, nil, err
+		}
+		if r.BatchID != id || r.Member == nil {
+			return b, nil, contract.Fail("evidence_stale", "invalid membership")
+		}
+		runs[i] = r
+	}
+	return b, runs, nil
+}
+func writeWorkspace(ctx context.Context, tx *sql.Tx, b contract.Batch) error {
+	b.Revision++
+	data, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE batches SET data=? WHERE id=?", data, b.ID); err != nil {
+		return err
+	}
+	return event(ctx, tx, b.ID, b.Revision, "batch.changed", b)
+}
+
+// SaveWorkspace guards the entire revision vector. Cancellation, a pause
+// or a new input invalidates every outstanding group approval.
+func (s *Store) SaveWorkspace(ctx context.Context, b contract.Batch, runs []contract.Run) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	prior, err := readBatch(ctx, tx, b.ID)
+	if err != nil {
+		return err
+	}
+	if prior.Revision != b.Revision || prior.Workspace == nil || len(runs) != len(prior.RunIDs) {
+		return contract.Fail("revision_conflict", "workspace changed")
+	}
+	for i, r := range runs {
+		cur, err := readRun(ctx, tx, prior.RunIDs[i])
+		if err != nil {
+			return err
+		}
+		if r.ID != cur.ID || cur.Revision != r.Revision || cur.BatchID != b.ID {
+			return contract.Fail("revision_conflict", "workspace member changed")
+		}
+		if contract.Digest(cur) != contract.Digest(r) {
+			if err = writeRun(ctx, tx, &r, "workspace.changed"); err != nil {
+				return err
+			}
+		}
+	}
+	if err = writeWorkspace(ctx, tx, b); err != nil {
+		return err
+	}
+	return s.Fault.Do("db.workspace", tx.Commit)
+}
+
+// A new repair round invalidates the aggregate and returns its peers to
+// the joint review barrier before any further delivery can be recorded.
+func reopenWorkspace(ctx context.Context, tx *sql.Tx, r *contract.Run) error {
+	b, err := readBatch(ctx, tx, r.BatchID)
+	if err != nil {
+		return err
+	}
+	if b.Workspace.Status != "delivered" {
+		return contract.Fail("invalid_transition", "workspace already reopened")
+	}
+	b.Workspace.Status = "reopening"
+	b.Workspace.Verified = ""
+	b.Workspace.Evidence = nil
+	for _, id := range b.RunIDs {
+		member := r
+		if id != r.ID {
+			peer, err := readRun(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			member = &peer
+			member.Status = "workspace_local"
+			member.Phase = "publish"
+		}
+		member.Member.Approved = ""
+		delete(member.Gates, "publication")
+		member.Publication.Ready = false
+		member.Publication.ReadyPending = true
+		if id != r.ID {
+			if err := writeRun(ctx, tx, member, "workspace.changed"); err != nil {
+				return err
+			}
+		}
+	}
+	return writeWorkspace(ctx, tx, b)
+}

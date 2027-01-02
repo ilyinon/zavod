@@ -28,6 +28,8 @@ func Schema(role string) map[string]any {
 	severity := enum("major", "minor")
 	origin := enum("introduced", "preexisting_required", "preexisting_unrelated", "specification")
 	switch role {
+	case "workspace_reviewer":
+		return object(map[string]any{"target_version": text(), "assessment": text(), "blockers": array(text()), "components": array(object(map[string]any{"name": text(), "candidate": text(), "path": text(), "line": map[string]any{"type": "integer", "minimum": 1}, "reason": text()}))})
 	case "test_generator":
 		return object(map[string]any{"applicable": map[string]any{"type": "boolean"}, "source": map[string]any{"type": "string", "maxLength": 16384}, "reason": text()})
 	case "planner":

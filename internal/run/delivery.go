@@ -65,9 +65,9 @@ func (e *Engine) refreshRemote(ctx context.Context, r contract.Run) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		p.StaleReason = "Не удалось подтвердить готовность GitLab. " + err.Error()
+		p.StaleReason = "Не удалось подтвердить готовность публикации. " + err.Error()
 	case !ready:
-		p.StaleReason = "GitLab пока не подтверждает готовность MR."
+		p.StaleReason = "Публикация пока не готова к слиянию."
 	case !e.ChecksCurrent(r):
 		p.StaleReason = "Окружение изменилось. Для подтверждения готовности повторите проверки и ревью."
 	default:
@@ -96,7 +96,7 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 	poll, cancel := context.WithDeadline(ctx, time.UnixMilli(r.CIDeadline))
 	defer cancel()
 	timeout := contract.Fail("ci_timeout", "Истёк период ожидания CI. Resume продолжит наблюдение")
-	verify := r.Phase == "verify_delivery"
+	verify := r.Phase == "verify_delivery" && r.Member == nil
 	if verify {
 		if changed, err := e.refreshInputs(poll, r); changed || err != nil {
 			if ctx.Err() == nil && poll.Err() != nil {
@@ -164,6 +164,14 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 		backoff = time.Second
 	}
 	if ready {
+		if r.Member != nil {
+			return e.update(ctx, r, func(cur *contract.Run) error {
+				cur.Phase = "verify_delivery"
+				cur.Status = "workspace_ci"
+				cur.CIDeadline = 0
+				return nil
+			})
+		}
 		if verify {
 			err := e.finishDelivery(poll, r, "delivered")
 			if err != nil && ctx.Err() == nil && poll.Err() != nil {

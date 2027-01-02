@@ -111,6 +111,7 @@ type Profile struct {
 		ForbiddenPatterns []string `json:"forbidden_patterns,omitempty"`
 	} `json:"commit_policy"`
 	ContextFiles []string `json:"context_files"`
+	GitHub       *GitHub  `json:"github,omitempty"`
 	GitLab       *GitLab  `json:"gitlab,omitempty"`
 }
 type JobScope struct {
@@ -123,7 +124,28 @@ type FeedbackPolicy struct {
 	Debounce   int    `json:"debounce_seconds,omitempty"`
 	MaxRepairs int    `json:"max_repair_rounds,omitempty"`
 }
+type GitHub struct {
+	Repository   string         `json:"repository"`
+	AuthEnv      string         `json:"auth_env"`
+	TargetBranch string         `json:"target_branch"`
+	RequiredJobs []string       `json:"required_jobs,omitempty"`
+	SkipCI       bool           `json:"skip_ci,omitempty"`
+	ReviewerIDs  []int          `json:"reviewer_ids,omitempty"`
+	Feedback     FeedbackPolicy `json:"feedback,omitempty"`
+	WatchSeconds int            `json:"watch_seconds,omitempty"`
+}
+
+// Forge returns the shared publication policy without changing the persisted profile.
+func (p Profile) Forge() *GitLab {
+	if h := p.GitHub; h != nil {
+		return &GitLab{GitHub: h, BaseURL: "https://github.com", AuthEnv: h.AuthEnv, TargetBranch: h.TargetBranch, RequiredJobs: h.RequiredJobs, SkipCI: h.SkipCI, ReviewerIDs: h.ReviewerIDs, Feedback: h.Feedback, WatchSeconds: h.WatchSeconds, PipelineKind: "branch", TargetPolicy: "require_same_target"}
+	}
+	return p.GitLab
+}
+
 type GitLab struct {
+	GitHub       *GitHub             `json:"-"`
+	SkipCI       bool                `json:"skip_ci,omitempty"`
 	Feedback     FeedbackPolicy      `json:"feedback,omitempty"`
 	WatchSeconds int                 `json:"watch_seconds,omitempty"`
 	SyncTarget   bool                `json:"sync_target,omitempty"`
@@ -288,10 +310,14 @@ func (p Profile) Validate(publish bool) error {
 			return err
 		}
 	}
-	if publish || p.GitLab != nil {
-		g := p.GitLab
-		if g == nil || g.ProjectID < 1 || g.AuthEnv == "" || g.TargetBranch == "" || len(g.RequiredJobs) == 0 {
-			return fmt.Errorf("для публикации требуется полный профиль gitlab с required_jobs")
+	if p.GitHub != nil {
+		if p.GitLab != nil || p.Sources != nil || !regexp.MustCompile(`^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$`).MatchString(p.GitHub.Repository) || strings.HasSuffix(p.GitHub.Repository, "/.") || strings.HasSuffix(p.GitHub.Repository, "/..") {
+			return fmt.Errorf("github requires owner/repo and excludes gitlab and Jira")
+		}
+	}
+	if g := p.Forge(); publish || g != nil {
+		if g == nil || (g.GitHub == nil && g.ProjectID < 1) || g.AuthEnv == "" || strings.TrimSpace(g.TargetBranch) == "" || (len(g.RequiredJobs) == 0) != g.SkipCI || g.SkipCI && len(g.JobScopes) > 0 {
+			return fmt.Errorf("publication requires a forge, target, credentials and either required_jobs or explicit skip_ci")
 		}
 		names := map[string]bool{}
 		for _, name := range g.RequiredJobs {
@@ -313,7 +339,7 @@ func (p Profile) Validate(publish bool) error {
 		if err := URL(g.BaseURL); err != nil {
 			return err
 		}
-		if g.PipelineKind != "branch" && g.PipelineKind != "merged_result" {
+		if !g.SkipCI && g.PipelineKind != "branch" && g.PipelineKind != "merged_result" {
 			return fmt.Errorf("неверный pipeline_kind")
 		}
 		if g.TargetPolicy != "refresh_mergeability" && g.TargetPolicy != "require_same_target" {

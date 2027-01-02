@@ -470,8 +470,8 @@ func Secrets(p contract.Profile) []string {
 	for _, connection := range p.Connections {
 		values[os.Getenv(connection.AuthEnv)] = true
 	}
-	if p.GitLab != nil {
-		values[os.Getenv(p.GitLab.AuthEnv)] = true
+	if p.Forge() != nil {
+		values[os.Getenv(p.Forge().AuthEnv)] = true
 	}
 	for _, ref := range p.Execution.SecretEnv {
 		values[os.Getenv(ref)] = true

@@ -109,6 +109,26 @@ func fakeCodex() {
 		result = map[string]any{"applicable": true, "reason": "function returns the wrong constant", "source": `package sample
 import "testing"
 func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EXPECTED bad value")}}`}
+	case "workspace_reviewer":
+		raw, err := os.ReadFile(filepath.Join(root, "workspace.json"))
+		if err != nil {
+			panic(err)
+		}
+		var spec struct {
+			Components map[string]struct{ Candidate string }
+		}
+		if err = json.Unmarshal(raw, &spec); err != nil {
+			panic(err)
+		}
+		var citations []any
+		for name, c := range spec.Components {
+			citations = append(citations, map[string]any{"name": name, "candidate": c.Candidate, "path": "implemented.txt", "line": 1, "reason": "Both callers use the same format"})
+		}
+		blockers := []string{}
+		if strings.Contains(string(prompt), "fixture_incompatible") {
+			blockers = append(blockers, "incompatible API")
+		}
+		result = map[string]any{"target_version": target, "assessment": "checked consumer and producer", "components": citations, "blockers": blockers}
 	case "planner":
 		plan := "Добавить implemented.txt и проверить его содержимое."
 		if strings.Contains(string(prompt), "fixture_plan_path") {

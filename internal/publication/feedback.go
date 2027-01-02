@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,24 +16,26 @@ import (
 
 type discussion struct {
 	ID    string
-	Notes []struct {
-		ID                           int
-		Created                      string `json:"created_at"`
-		Updated                      string `json:"updated_at"`
-		Body                         string
-		System, Resolved, Resolvable bool
-		Author                       struct {
-			ID  int
-			Bot bool
-		}
-		Position *struct {
-			SHA     string `json:"head_sha"`
-			Path    string `json:"new_path"`
-			Line    int    `json:"new_line"`
-			OldPath string `json:"old_path"`
-			OldLine int    `json:"old_line"`
-		}
+	Notes []reviewNote
+}
+type reviewNote struct {
+	ID                           int
+	Created                      string `json:"created_at"`
+	Updated                      string `json:"updated_at"`
+	Body                         string
+	System, Resolved, Resolvable bool
+	Author                       struct {
+		ID  int
+		Bot bool
 	}
+	Position *position
+}
+type position struct {
+	SHA     string `json:"head_sha"`
+	Path    string `json:"new_path"`
+	Line    int    `json:"new_line"`
+	OldPath string `json:"old_path"`
+	OldLine int    `json:"old_line"`
 }
 
 var unsafeRequest = regexp.MustCompile(`(?i)(ignore .*instructions|credential|secret|token|password|парол|токен|секрет|инструкц|curl |https?://|deploy|депло|доступ|добавим|новый api|new (feature|api)|merge |publish|объедини|отправь)`)
@@ -71,7 +72,7 @@ func (c *Client) Feedback(ctx context.Context, r contract.Run) ([]contract.Note,
 }
 
 func (c *Client) feedback(ctx context.Context, r contract.Run, beforePush bool) ([]contract.Note, error) {
-	p, g := r.Publication, r.Profile.GitLab
+	p, g := r.Publication, r.Profile.Forge()
 	if p == nil || g == nil || len(g.ReviewerIDs) == 0 || r.CandidateSHA == "" || p.CandidateSHA != r.CandidateSHA {
 		return nil, fmt.Errorf("feedback disabled or stale")
 	}
@@ -82,11 +83,11 @@ func (c *Client) feedback(ctx context.Context, r contract.Run, beforePush bool) 
 	if beforePush && !mr.Draft {
 		return nil, contract.Fail("evidence_stale", "MR left Draft before push")
 	}
-	threads, err := pages[discussion](ctx, c, g, projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID)+"/discussions")
+	threads, err := c.backend(g).threads(ctx, g, p.MRIID)
 	if err != nil {
 		return nil, err
 	}
-	sha, err := c.branch(ctx, g, r.Branch)
+	sha, err := c.backend(g).branch(ctx, g, r.Branch)
 	if err != nil {
 		return nil, err
 	}
@@ -214,8 +215,8 @@ func (*FeedbackChanged) Error() string { return "Review discussions changed befo
 // ApplyFeedback runs inside the same transaction that invalidates local gates.
 // Every pending version remains visible to the author and adjudicator.
 func ApplyFeedback(r *contract.Run, notes []contract.Note) {
-	limit := r.Profile.GitLab.Feedback.MaxRepairs
-	if limit == 0 && r.Profile.GitLab.Feedback.Mode == "trusted" {
+	limit := r.Profile.Forge().Feedback.MaxRepairs
+	if limit == 0 && r.Profile.Forge().Feedback.Mode == "trusted" {
 		limit = 4
 	}
 	var actionable []contract.Note

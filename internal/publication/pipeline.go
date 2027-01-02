@@ -207,9 +207,12 @@ func selectJobs(g *contract.GitLab, p Pipeline, jobs []contract.JobEvidence) ver
 }
 
 func (c *Client) VerifyTarget(ctx context.Context, r contract.Run) error {
-	g := r.Profile.GitLab
+	g := r.Profile.Forge()
 	if err := r.Profile.Validate(true); err != nil {
 		return err
+	}
+	if g.SkipCI || g.GitHub != nil {
+		return contract.Fail("insufficient_evidence", "already_fixed requires verified GitLab target CI")
 	}
 	target, err := c.branch(ctx, g, g.TargetBranch)
 	if err != nil {
@@ -251,7 +254,7 @@ func (c *Client) VerifyTarget(ctx context.Context, r contract.Run) error {
 // Use identical selection rules for the first observation and every
 // confirmation. A target-only delivery has no MR.
 func (c *Client) latestPipeline(ctx context.Context, r contract.Run, iid int, target string) (*Pipeline, error) {
-	g := r.Profile.GitLab
+	g := r.Profile.Forge()
 	path := projectPath(g) + "/merge_requests/" + strconv.Itoa(iid) + "/pipelines"
 	if iid == 0 {
 		path = projectPath(g) + "/pipelines?sha=" + url.QueryEscape(target) + "&ref=" + url.QueryEscape(g.TargetBranch)
@@ -290,7 +293,7 @@ func (c *Client) latestPipeline(ctx context.Context, r contract.Run, iid int, ta
 }
 
 func (c *Client) pipelineDetail(ctx context.Context, r contract.Run, expected Pipeline, targetOnly bool) (Pipeline, error) {
-	g := r.Profile.GitLab
+	g := r.Profile.Forge()
 	var actual Pipeline
 	if err := c.request(ctx, g, "GET", projectPath(g)+"/pipelines/"+strconv.Itoa(expected.ID), nil, &actual); err != nil {
 		return actual, err
@@ -324,7 +327,28 @@ func (c *Client) confirmJobs(ctx context.Context, g *contract.GitLab, p *contrac
 }
 
 func (c *Client) confirmCI(ctx context.Context, r contract.Run, p *contract.Publication, recheckJobs bool) error {
-	g := r.Profile.GitLab
+	g := r.Profile.Forge()
+	if g.SkipCI || g.GitHub != nil {
+		if recheckJobs && c.BeforeReady != nil {
+			if err := c.BeforeReady(ctx, r); err != nil {
+				return err
+			}
+		}
+		if g.SkipCI {
+			if p.Outcome != "disabled" {
+				return contract.Fail("evidence_stale", "missing explicit skip")
+			}
+			return nil
+		}
+		copy := *p
+		if err := c.actions(ctx, r, &copy); err != nil {
+			return err
+		}
+		if copy.Outcome != "passed" || copy.PipelineID != p.PipelineID || contract.Digest(copy.Evidence) != contract.Digest(p.Evidence) {
+			return contract.Fail("evidence_stale", "GitHub Actions changed")
+		}
+		return nil
+	}
 	if recheckJobs {
 		if err := c.confirmJobs(ctx, g, p); err != nil {
 			return err

@@ -21,7 +21,7 @@ var failedTest = regexp.MustCompile(`(?m)--- FAIL: (Test[A-Za-z0-9_]+)`)
 func (e *Engine) complete(ctx context.Context, r contract.Run, finish func(*contract.Run) error) error {
 	var facts []store.Fact
 	var artifacts []contract.Artifact
-	if r.Profile.GitLab != nil && r.AuthorArtifact != "" && r.CandidateSHA != r.BaseSHA {
+	if r.Profile.Forge() != nil && r.AuthorArtifact != "" && r.CandidateSHA != r.BaseSHA {
 		draft, err := e.mrDraft(ctx, r)
 		if err != nil {
 			return err

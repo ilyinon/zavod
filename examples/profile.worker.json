@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "connections": {
+    "codex-main": {
+      "provider": "codex",
+      "binary": "codex",
+      "max_concurrency": 2
+    }
+  },
+  "models": {
+    "planner": {
+      "connection": "codex-main",
+      "model": "MODEL_ID",
+      "reasoning_effort": "high"
+    },
+    "author": {
+      "connection": "codex-main",
+      "model": "MODEL_ID",
+      "reasoning_effort": "high"
+    },
+    "adjudicator": {
+      "connection": "codex-main",
+      "model": "MODEL_ID",
+      "reasoning_effort": "high"
+    },
+    "diagnostician": {
+      "connection": "codex-main",
+      "model": "MODEL_ID",
+      "reasoning_effort": "high"
+    },
+    "review_correctness": {
+      "connection": "codex-main",
+      "model": "MODEL_ID",
+      "reasoning_effort": "high"
+    },
+    "review_compatibility": {
+      "connection": "codex-main",
+      "model": "MODEL_ID",
+      "reasoning_effort": "high"
+    },
+    "review_minimalism": {
+      "connection": "codex-main",
+      "model": "MODEL_ID",
+      "reasoning_effort": "high"
+    },
+    "review_consistency": {
+      "connection": "codex-main",
+      "model": "MODEL_ID",
+      "reasoning_effort": "high"
+    }
+  },
+  "execution": {
+    "mode": "host",
+    "env": {},
+    "secret_env": {}
+  },
+  "checks": {
+    "setup": [],
+    "before": [],
+    "required": [
+      {
+        "id": "unit",
+        "kind": "go_test_json",
+        "argv": [
+          "go",
+          "test",
+          "./..."
+        ],
+        "skip_patterns": []
+      }
+    ],
+    "after": []
+  },
+  "limits": {
+    "plan_rounds": 3,
+    "code_rounds": 3,
+    "check_cycles": 3,
+    "provider_attempts_per_job": 3,
+    "api_turns_per_attempt": 32,
+    "tool_calls_per_attempt": 100
+  },
+  "timeouts": {
+    "model_seconds": 900,
+    "check_seconds": 900,
+    "tool_seconds": 120,
+    "ci_wait_seconds": 3600
+  },
+  "human_validate_plan": false,
+  "commit_policy": {},
+  "context_files": [],
+  "gitlab": {
+    "base_url": "https://gitlab.example.org",
+    "project_id": 103,
+    "auth_env": "GITLAB_TOKEN",
+    "target_branch": "main",
+    "pipeline_kind": "branch",
+    "target_policy": "require_same_target",
+    "required_jobs": [
+      "unit",
+      "lint"
+    ]
+  }
+}

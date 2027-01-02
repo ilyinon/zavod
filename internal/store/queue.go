@@ -21,6 +21,7 @@ func (s *Store) Queue(ctx context.Context) ([]QueueItem, error) {
  FROM runs AS r
  LEFT JOIN batches AS b ON b.id=json_extract(CAST(r.data AS TEXT),'$.batch_id')
  WHERE json_extract(CAST(r.data AS TEXT),'$.status')='queued'
+ AND COALESCE(json_extract(CAST(b.data AS TEXT),'$.workspace.status'),'') <> 'reopening'
  AND (COALESCE(json_extract(CAST(b.data AS TEXT),'$.paused'),0)=0 OR json_extract(CAST(r.data AS TEXT),'$.next_poll_at_ms')>0)
  ORDER BY r.rowid`)
 	if err != nil {

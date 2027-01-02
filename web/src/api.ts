@@ -32,6 +32,8 @@ export type Decision = {
 };
 export type ReviewMode = "strict" | "standard";
 export type Run = {
+  batch_id?: string;
+  member?: {name: string; depends_on?: string[]};
   review_notes?: { note_id: number; text: string; suggestion?: boolean; pending?: boolean; category?: string; head_sha: string }[];
   id: string;
   key: string;
@@ -86,6 +88,7 @@ export type Profile = Record<string, unknown> & {
   criteria?: { id: string; expected: string; manual?: boolean }[];
 };
 export type Batch = {
+  workspace?: {key: string; status: string; plan: string; verified_set?: string; message?: string; artifacts?: string[]};
   id: string;
   title: string;
   revision: number;
@@ -206,6 +209,14 @@ export function acceptSequence(last: number, incoming: number): number {
   return incoming > last ? incoming : last;
 }
 export const statusLabels: Record<string, string> = {
+  workspace_blocked: "Ждёт зависимости",
+  workspace_local: "Ждёт общей проверки",
+  workspace_ci: "Ждёт остальные CI",
+  building: "В работе",
+  validating: "Общие проверки",
+  publishing: "Публикация и CI",
+  releasing: "Проверка готовности",
+  reopening: "Возврат в Draft",
   queued: "В очереди",
   running: "Выполняется",
   pending: "Ожидает",
@@ -238,7 +249,9 @@ export const stageLabels: Record<string, string> = {
   checks: "Проверки",
   code_review: "Ревью кода",
   publish: "Публикация",
-  await_ci: "GitLab CI",
+  await_ci: "Проверки CI",
+  workspace_reviewer: "Ревью репозиториев",
+  workspace_review: "Совместное ревью",
   verify_delivery: "Проверка доставки",
 };
 export const roleLabels: Record<string, string> = {

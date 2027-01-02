@@ -26,6 +26,7 @@ func attachEvents(s *review.Signals, r contract.Run) {
 	s.CIFailure = r.FeedbackSource == "ci_failure"
 	s.Repair = r.FeedbackSource == "check_failure" || r.FeedbackSource == "review"
 	s.GitLab = r.Profile.GitLab != nil
+	s.GitHub = r.Profile.GitHub != nil
 	s.ExtraContext = len(r.Documents) > 0 || len(r.Profile.ContextFiles) > 0 || len(r.Notes) > 0
 	// Older runs stored only a text prefix. Never infer an MR command from prose.
 	if r.FeedbackSource == "" && r.CheckFailure != "" && strings.HasPrefix(r.CheckFailure, "CI ") {
