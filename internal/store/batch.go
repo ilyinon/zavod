@@ -75,6 +75,10 @@ func (s *Store) ApplyBatch(ctx context.Context, id string, a contract.Action) (c
 		return contract.Receipt{}, contract.Fail("invalid_input", "неверное действие batch")
 	}
 	b.Paused = a.Action == "pause"
+	if !b.Paused && b.Workspace != nil && b.Workspace.Status == "attention_required" {
+		b.Workspace.Status = "building"
+		b.Workspace.Message = ""
+	}
 	b.Revision++
 	data, _ = json.Marshal(b)
 	if _, err = tx.ExecContext(ctx, "UPDATE batches SET data=? WHERE id=?", data, id); err != nil {

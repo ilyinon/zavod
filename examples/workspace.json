@@ -1,0 +1,69 @@
+{
+  "key": "OPS-142",
+  "sources": {
+    "jira": {
+      "url": "https://jira.example.org",
+      "edition": "dc",
+      "token_env": "JIRA_TOKEN"
+    },
+    "confluence": {
+      "url": "https://wiki.example.org",
+      "edition": "dc",
+      "token_env": "WIKI_TOKEN"
+    },
+    "comments": true,
+    "discover_confluence": true,
+    "max_pages": 10
+  },
+  "publish": false,
+  "parallelism": 2,
+  "components": [
+    {
+      "name": "api",
+      "repo": "../../api",
+      "profile": "profile.project.json",
+      "base": "main",
+      "responsibility": "Implement the versioned Go API and update the OpenAPI spec."
+    },
+    {
+      "name": "worker",
+      "repo": "../../worker",
+      "profile": "profile.worker.json",
+      "base": "main",
+      "responsibility": "Adapt the Go event consumer.",
+      "depends_on": [
+        "api"
+      ],
+      "match": [
+        "worker",
+        "consumer",
+        "обработчик"
+      ]
+    },
+    {
+      "name": "web",
+      "repo": "../../web",
+      "profile": "profile.frontend.json",
+      "base": "main",
+      "responsibility": "Update the TypeScript client and UI.",
+      "depends_on": [
+        "api"
+      ]
+    }
+  ],
+  "checks": {
+    "review_by_model": true,
+    "contracts": [
+      "cmp",
+      "api/openapi.yaml",
+      "web/openapi.yaml"
+    ],
+    "integration": [
+      "make",
+      "-C",
+      "api",
+      "test-integration",
+      "WORKSPACE=.."
+    ]
+  }
+}

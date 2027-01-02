@@ -148,6 +148,7 @@ type JobEvidence struct {
 	Name       string   `json:"name"`
 	Status     string   `json:"status"`
 	Reason     string   `json:"failure_reason,omitempty"`
+	FailedStep string   `json:"failed_step,omitempty"`
 	Optional   bool     `json:"allow_failure,omitempty"`
 }
 
@@ -272,6 +273,7 @@ type Sync struct {
 	Candidate string `json:"candidate"`
 }
 type Run struct {
+	Member                *Member               `json:"member,omitempty"`
 	Prepared              bool                  `json:"prepared,omitempty"`
 	CancelOperation       string                `json:"cancel_operation,omitempty"`
 	JiraRoute             string                `json:"jira_route,omitempty"`
@@ -346,6 +348,20 @@ type Run struct {
 
 func (r *Run) Actions() {
 	r.AllowedActions = []string{}
+	if r.Member != nil {
+		switch r.Status {
+		case "workspace_local", "workspace_ci":
+			if r.Publication == nil || !r.Publication.ReadyPending {
+				r.AllowedActions = []string{"answer", "cancel", "revalidate"}
+			}
+			return
+		case "verified_local", "delivered":
+			if r.Status == "delivered" && len(r.Profile.Forge().ReviewerIDs) > 0 {
+				r.AllowedActions = []string{"feedback"}
+			}
+			return
+		}
+	}
 	if r.Status == "cancelled" && r.Publication != nil && r.Publication.ReadyPending {
 		// Recovery owns the MR until the cancellation is confirmed.
 		return
@@ -372,12 +388,12 @@ func (r *Run) Actions() {
 		}
 	case "verified_local":
 		r.AllowedActions = []string{"answer", "revalidate", "re_review"}
-		if r.Profile.GitLab != nil {
+		if r.Profile.Forge() != nil {
 			r.AllowedActions = []string{"publish", "answer", "revalidate", "re_review"}
 		}
 	case "delivered":
 		r.AllowedActions = []string{"refresh_remote", "revalidate", "re_review"}
-		if r.Profile.GitLab != nil && len(r.Profile.GitLab.ReviewerIDs) > 0 && r.Publication != nil && r.Publication.MRIID > 0 {
+		if r.Profile.Forge() != nil && len(r.Profile.Forge().ReviewerIDs) > 0 && r.Publication != nil && r.Publication.MRIID > 0 {
 			r.AllowedActions = append(r.AllowedActions, "feedback")
 		}
 	}
@@ -392,6 +408,8 @@ func (r *Run) Actions() {
 }
 
 type CreateRun struct {
+	ImportJira  bool       `json:"import_jira,omitempty"`
+	Issue       int        `json:"github_issue,omitempty"`
 	Bugfix      bool       `json:"bugfix,omitempty"`
 	Documents   []Document `json:"documents,omitempty"`
 	OperationID string     `json:"operation_id"`
@@ -455,13 +473,14 @@ type Snapshot struct {
 	Batches  []Batch `json:"batches"`
 }
 type Batch struct {
-	ID          string   `json:"id"`
-	Title       string   `json:"title"`
-	Revision    int64    `json:"revision"`
-	Paused      bool     `json:"paused"`
-	Parallelism int      `json:"parallelism"`
-	RunIDs      []string `json:"run_ids"`
-	CreatedAt   string   `json:"created_at"`
+	Workspace   *WorkspaceRun `json:"workspace,omitempty"`
+	ID          string        `json:"id"`
+	Title       string        `json:"title"`
+	Revision    int64         `json:"revision"`
+	Paused      bool          `json:"paused"`
+	Parallelism int           `json:"parallelism"`
+	RunIDs      []string      `json:"run_ids"`
+	CreatedAt   string        `json:"created_at"`
 }
 type BatchRequest struct {
 	OperationID    string `json:"operation_id"`

@@ -40,7 +40,9 @@ func (c *Client) failure(ctx context.Context, r contract.Run, jobs []contract.Jo
 		}
 		fmt.Fprintf(&out, "Job %s (%d/%s) %s\n%s\n", job.Name, job.ProjectID, strings.Join(job.BridgePath, "/"), job.Reason, excerpt(process.Redact(string(trace), secrets)))
 	}
-	summary := process.Redact(out.String(), secrets)
+	return c.recordFailure(ctx, r, process.Redact(out.String(), secrets), secrets)
+}
+func (c *Client) recordFailure(ctx context.Context, r contract.Run, summary string, secrets []string) error {
 	artifact, err := c.Store.File(r.ID, "", "ci_failure", []byte(summary), secrets)
 	if err != nil {
 		return err

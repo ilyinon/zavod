@@ -157,12 +157,13 @@ func root() *cobra.Command {
 	base := start.Flags().String("base", "HEAD", "Git base ref")
 	key := start.Flags().String("key", "", "Ключ задачи")
 	bugfix := start.Flags().Bool("bugfix", false, "Require a failing Go regression on base and a pass on candidate (needs regression_image)")
+	issue := start.Flags().Int("github-issue", 0, "Import a GitHub issue number")
 	jira := start.Flags().Bool("jira", false, "Import --key and configured Confluence pages")
 	task := start.Flags().String("task", "", "Markdown задачи")
 	profile := start.Flags().String("profile", defaultProfilePath(), "JSON профиля")
 	branch := start.Flags().String("branch", "", "Source branch")
 	reviewMode := start.Flags().String("review-mode", string(contract.ReviewStrict), "Режим ревью: strict или standard")
-	publish := start.Flags().Bool("publish", false, "Разрешить публикацию в GitLab")
+	publish := start.Flags().Bool("publish", false, "Разрешить публикацию в GitLab или GitHub")
 	start.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
 		p, err := readProfile(*profile)
 		if err != nil {
@@ -171,6 +172,12 @@ func root() *cobra.Command {
 		absolute, err := filepath.Abs(*repo)
 		if err != nil {
 			return err
+		}
+		if *issue != 0 {
+			if *task != "" || *jira {
+				return fmt.Errorf("choose one task source")
+			}
+			return c.call(cmd.Context(), "POST", "/runs", contract.CreateRun{OperationID: c.operationID(), Key: *key, Repo: absolute, Base: *base, Issue: *issue, Profile: p, Bugfix: *bugfix, Branch: *branch, Publish: *publish, ReviewMode: contract.ReviewMode(*reviewMode)})
 		}
 		if *jira {
 			if p.Sources == nil || *task != "" {
@@ -337,6 +344,23 @@ func root() *cobra.Command {
 		return scanner.Err()
 	})
 	runs.AddCommand(events)
+	group := &cobra.Command{Use: "workspace", Short: "Coordinate dependent repositories for one task"}
+	root.AddCommand(group)
+	create := &cobra.Command{Use: "start"}
+	spec := create.Flags().String("manifest", "", "Workspace manifest JSON")
+	_ = create.MarkFlagRequired("manifest")
+	create.RunE = c.wrap(func(cmd *cobra.Command, args []string) error {
+		input, err := readWorkspace(*spec)
+		if err != nil {
+			return err
+		}
+		input.OperationID = c.operationID()
+		return c.call(cmd.Context(), "POST", "/workspaces", input)
+	})
+	group.AddCommand(create)
+	group.AddCommand(&cobra.Command{Use: "status WORKSPACE_ID", Args: cobra.ExactArgs(1), RunE: c.wrap(func(cmd *cobra.Command, args []string) error {
+		return c.call(cmd.Context(), "GET", "/workspaces/"+args[0], nil)
+	})})
 	batch := &cobra.Command{Use: "batch"}
 	root.AddCommand(batch)
 	batchStart := &cobra.Command{Use: "start"}
@@ -436,6 +460,30 @@ func (c *cli) print(value any) error {
 		encoder.SetIndent("", "  ")
 	}
 	return encoder.Encode(value)
+}
+func readWorkspace(path string) (contract.WorkspaceRequest, error) {
+	var input contract.WorkspaceRequest
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return input, err
+	}
+	if err = contract.Decode(raw, &input); err != nil {
+		return input, err
+	}
+	dir, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return input, err
+	}
+	for i := range input.Components {
+		m := &input.Components[i]
+		if m.Repo != "" && !filepath.IsAbs(m.Repo) {
+			m.Repo = filepath.Join(dir, m.Repo)
+		}
+		if m.Profile != "" && !filepath.IsAbs(m.Profile) {
+			m.Profile = filepath.Join(dir, m.Profile)
+		}
+	}
+	return input, nil
 }
 func readProfile(path string) (contract.Profile, error) {
 	var p contract.Profile

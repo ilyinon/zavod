@@ -325,6 +325,11 @@ func (s *Store) Apply(ctx context.Context, id string, action contract.Action, fn
 	if err = fn(&r, tx); err != nil {
 		return contract.Receipt{}, err
 	}
+	if r.Member != nil && action.Action == "feedback" && r.Status == "queued" {
+		if err = reopenWorkspace(ctx, tx, &r); err != nil {
+			return contract.Receipt{}, err
+		}
+	}
 	if err = writeRun(ctx, tx, &r, "control.applied"); err != nil {
 		return contract.Receipt{}, err
 	}
@@ -617,6 +622,12 @@ func (s *Store) Jobs(ctx context.Context, id string) ([]contract.Job, error) {
 	}
 	return result, rows.Err()
 }
+func jobAllowed(r contract.Run, kind, role string) bool {
+	if kind == "workspace_review" || role == "workspace_reviewer" {
+		return kind == "workspace_review" && role == "workspace_reviewer" && r.Member != nil && r.Member.Lead && (r.Status == "workspace_local" || r.Status == "workspace_ci")
+	}
+	return r.Status == "running"
+}
 func (s *Store) Reserve(ctx context.Context, id, kind, role, target string, round int) (contract.Job, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -627,7 +638,7 @@ func (s *Store) Reserve(ctx context.Context, id, kind, role, target string, roun
 	if err != nil {
 		return contract.Job{}, err
 	}
-	if r.Status != "running" {
+	if !jobAllowed(r, kind, role) {
 		return contract.Job{}, context.Canceled
 	}
 	key := fmt.Sprintf("%s/%s/%s/%d", kind, role, target, round)
@@ -681,7 +692,7 @@ func (s *Store) StartJob(ctx context.Context, j contract.Job) error {
 	if err != nil {
 		return err
 	}
-	if r.Status != "running" {
+	if !jobAllowed(r, j.Kind, j.Role) {
 		return context.Canceled
 	}
 	var data []byte

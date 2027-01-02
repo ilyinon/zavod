@@ -97,6 +97,7 @@ func (c *Client) request(ctx context.Context, g *contract.GitLab, method, path s
 func projectPath(g *contract.GitLab) string { return "/projects/" + strconv.Itoa(g.ProjectID) }
 
 type MR struct {
+	NodeID          string `json:"-"`
 	SourceProjectID int    `json:"source_project_id"`
 	TargetProjectID int    `json:"target_project_id"`
 	IID             int    `json:"iid"`
@@ -135,39 +136,50 @@ func sameOrigin(a, b string) bool {
 	y, f := url.Parse(b)
 	return e == nil && f == nil && x.Scheme == y.Scheme && x.Host == y.Host && x.User == nil
 }
-func (c *Client) Publish(ctx context.Context, r contract.Run) error {
-	g := r.Profile.GitLab
-	if err := r.Profile.Validate(true); err != nil {
-		return err
-	}
-	if err := workspace.Clean(ctx, filepath.Join(c.Store.RunDir(r.ID), "work"), r.CandidateSHA, r.Branch); err != nil {
-		return err
-	}
+func (c *Client) identity(ctx context.Context, g *contract.GitLab) (int, string, error) {
 	var user struct {
 		ID int `json:"id"`
 	}
 	if err := c.request(ctx, g, "GET", "/user", nil, &user); err != nil {
-		return err
+		return 0, "", err
 	}
 	var project struct {
 		ID      int    `json:"id"`
 		RepoURL string `json:"http_url_to_repo"`
 	}
 	if err := c.request(ctx, g, "GET", projectPath(g), nil, &project); err != nil {
-		return err
+		return 0, "", err
 	}
 	if project.ID != g.ProjectID || !sameOrigin(project.RepoURL, g.BaseURL) {
-		return fmt.Errorf("проект или origin GitLab не совпадает")
+		return 0, "", fmt.Errorf("проект или origin GitLab не совпадает")
+	}
+	return user.ID, project.RepoURL, nil
+}
+func (c *Client) Publish(ctx context.Context, r contract.Run) error {
+	g := r.Profile.Forge()
+	if err := r.Profile.Validate(true); err != nil {
+		return err
+	}
+	if err := workspace.Clean(ctx, filepath.Join(c.Store.RunDir(r.ID), "work"), r.CandidateSHA, r.Branch); err != nil {
+		return err
+	}
+	remoteAPI := c.backend(g)
+	userID, repoURL, err := remoteAPI.identity(ctx, g)
+	if err != nil {
+		return err
+	}
+	if userID < 1 {
+		return fmt.Errorf("invalid publication owner")
 	}
 	p := r.Publication
 	newPublication := p == nil
 	if p == nil {
-		p = &contract.Publication{OperationID: contract.ID(), UserID: user.ID, Jobs: map[string]string{}}
+		p = &contract.Publication{OperationID: contract.ID(), UserID: userID, Jobs: map[string]string{}}
 	}
-	if p.UserID != user.ID {
+	if p.UserID != userID {
 		return fmt.Errorf("изменился владелец публикации")
 	}
-	target, err := c.branch(ctx, g, g.TargetBranch)
+	target, err := c.backend(g).branch(ctx, g, g.TargetBranch)
 	if err != nil {
 		return err
 	}
@@ -184,8 +196,7 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 		// A lost create response may belong to an MR already closed or merged.
 		state = "all"
 	}
-	query := "?scope=all&state=" + state + "&source_branch=" + url.QueryEscape(r.Branch) + "&target_branch=" + url.QueryEscape(g.TargetBranch)
-	if err = c.request(ctx, g, "GET", projectPath(g)+"/merge_requests"+query, nil, &existing); err != nil {
+	if err = remoteAPI.list(ctx, g, r.Branch, state, &existing); err != nil {
 		return err
 	}
 	if len(existing) > 1 {
@@ -195,7 +206,7 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 		return fmt.Errorf("ветка уже связана с MR другого запуска")
 	}
 	for _, mr := range existing {
-		if mr.Source != r.Branch || mr.Target != g.TargetBranch || mr.State != "opened" || mr.Author.ID != user.ID || mr.ProjectID != g.ProjectID || mr.SourceProjectID != g.ProjectID || mr.TargetProjectID != g.ProjectID || mr.IID < 1 || mr.Author.ID < 1 {
+		if mr.Source != r.Branch || mr.Target != g.TargetBranch || mr.State != "opened" || mr.Author.ID != userID || mr.ProjectID != g.ProjectID || mr.SourceProjectID != g.ProjectID || mr.TargetProjectID != g.ProjectID || mr.IID < 1 || mr.Author.ID < 1 {
 			return fmt.Errorf("MR принадлежит другому владельцу")
 		}
 		if p.MRIID != 0 && p.MRIID != mr.IID {
@@ -203,7 +214,7 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 		}
 		p.MRIID = mr.IID
 	}
-	remote, err := c.branch(ctx, g, r.Branch)
+	remote, err := c.backend(g).branch(ctx, g, r.Branch)
 	if err != nil && !strings.Contains(err.Error(), "HTTP 404") {
 		return err
 	}
@@ -260,10 +271,10 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 			return err
 		}
 		pushErr := c.Store.Fault.Do("git.push", func() error {
-			_, err := process.Execute(ctx, filepath.Join(c.Store.RunDir(r.ID), "execution"), process.Request{ID: contract.ID(), Argv: []string{"git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "push", "--force-with-lease=refs/heads/" + r.Branch + ":" + p.ExpectedRemoteSHA, project.RepoURL, r.CandidateSHA + ":refs/heads/" + r.Branch}, Dir: filepath.Join(c.Store.RunDir(r.ID), "work"), Env: env, Timeout: 2 * time.Minute})
+			_, err := process.Execute(ctx, filepath.Join(c.Store.RunDir(r.ID), "execution"), process.Request{ID: contract.ID(), Argv: []string{"git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "push", "--force-with-lease=refs/heads/" + r.Branch + ":" + p.ExpectedRemoteSHA, repoURL, r.CandidateSHA + ":refs/heads/" + r.Branch}, Dir: filepath.Join(c.Store.RunDir(r.ID), "work"), Env: env, Timeout: 2 * time.Minute})
 			return err
 		})
-		remote, err = c.branch(ctx, g, r.Branch)
+		remote, err = c.backend(g).branch(ctx, g, r.Branch)
 		if err != nil || remote != r.CandidateSHA {
 			return fmt.Errorf("push outcome_unknown: %v; readback: %v", pushErr, err)
 		}
@@ -274,7 +285,7 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 			description = r.Documents[0].URL
 		}
 		var mr MR
-		err = c.request(ctx, g, "POST", projectPath(g)+"/merge_requests", map[string]any{"source_branch": r.Branch, "target_branch": g.TargetBranch, "title": "Draft: " + r.Key, "description": description + "\n\nVerified candidate `" + r.CandidateSHA + "`"}, &mr)
+		err = remoteAPI.create(ctx, g, r, description+"\n\nVerified candidate `"+r.CandidateSHA+"`", &mr)
 		if err != nil {
 			return fmt.Errorf("outcome_unknown: создание MR требует readback: %w", err)
 		}
@@ -291,7 +302,7 @@ func (c *Client) Publish(ctx context.Context, r contract.Run) error {
 }
 func (c *Client) save(ctx context.Context, id string, p *contract.Publication) error {
 	return c.Store.Update(ctx, id, func(r *contract.Run) error {
-		if r.Status != "running" && r.Status != "delivered" {
+		if r.Status != "running" && r.Status != "delivered" && r.Status != "workspace_ci" {
 			return context.Canceled
 		}
 		copy := *p
@@ -301,8 +312,8 @@ func (c *Client) save(ctx context.Context, id string, p *contract.Publication) e
 }
 func (c *Client) ownedMR(ctx context.Context, r contract.Run, p *contract.Publication) (MR, error) {
 	var mr MR
-	g := r.Profile.GitLab
-	err := c.request(ctx, g, "GET", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID)+"?with_merge_status_recheck=true", nil, &mr)
+	g := r.Profile.Forge()
+	err := c.backend(g).get(ctx, g, p.MRIID, &mr)
 	if err != nil {
 		return mr, err
 	}
@@ -328,8 +339,8 @@ func (c *Client) ensureDraft(ctx context.Context, r contract.Run, p *contract.Pu
 	if strings.TrimSpace(mr.Title) == "" {
 		return contract.Fail("evidence_stale", "Missing MR title")
 	}
-	g := r.Profile.GitLab
-	writeErr := c.request(ctx, g, "PUT", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), map[string]any{"title": "Draft: " + mr.Title}, nil)
+	g := r.Profile.Forge()
+	writeErr := c.backend(g).draft(ctx, g, mr, true)
 	mr, err = c.readMR(ctx, r, p)
 	if err != nil {
 		return err
@@ -338,7 +349,7 @@ func (c *Client) ensureDraft(ctx context.Context, r contract.Run, p *contract.Pu
 		if writeErr != nil {
 			return fmt.Errorf("Draft not confirmed: %w", writeErr)
 		}
-		return contract.Fail("evidence_stale", "GitLab did not confirm Draft")
+		return contract.Fail("evidence_stale", "Remote did not confirm Draft")
 	}
 	return nil
 }
@@ -372,7 +383,7 @@ func (c *Client) ReconcileDraft(ctx context.Context, id string) error {
 	if err != nil || r.Publication == nil || !r.Publication.ReadyPending || r.Status == "delivered" || r.RefreshOnly {
 		return err
 	}
-	if r.Profile.GitLab == nil || r.Publication.MRIID < 1 {
+	if r.Profile.Forge() == nil || r.Publication.MRIID < 1 {
 		return contract.Fail("evidence_stale", "Missing MR identity for Draft recovery")
 	}
 	if err = c.restoreDraft(cleanup, r, nil); err != nil {
@@ -389,7 +400,7 @@ func (c *Client) ReconcileDraft(ctx context.Context, id string) error {
 }
 
 func (c *Client) checkTarget(ctx context.Context, g *contract.GitLab, expected string) error {
-	head, err := c.branch(ctx, g, g.TargetBranch)
+	head, err := c.backend(g).branch(ctx, g, g.TargetBranch)
 	if err != nil {
 		return err
 	}
@@ -400,11 +411,11 @@ func (c *Client) checkTarget(ctx context.Context, g *contract.GitLab, expected s
 }
 
 func (c *Client) recheckRefs(ctx context.Context, r contract.Run) (MR, error) {
-	g, p := r.Profile.GitLab, r.Publication
+	g, p := r.Profile.Forge(), r.Publication
 	if err := c.checkTarget(ctx, g, p.TargetSHA); err != nil {
 		return MR{}, err
 	}
-	head, err := c.branch(ctx, g, r.Branch)
+	head, err := c.backend(g).branch(ctx, g, r.Branch)
 	if err != nil {
 		return MR{}, err
 	}
@@ -423,7 +434,7 @@ func (c *Client) ConfirmDelivery(ctx context.Context, r contract.Run) error {
 	}
 	err := c.confirmCI(ctx, r, p, true)
 	if err == nil && p.MRIID == 0 {
-		err = c.checkTarget(ctx, r.Profile.GitLab, r.CandidateSHA)
+		err = c.checkTarget(ctx, r.Profile.Forge(), r.CandidateSHA)
 	} else if err == nil {
 		var mr MR
 		mr, err = c.recheckRefs(ctx, r)
@@ -456,7 +467,7 @@ func (c *Client) withholdDelivery(ctx context.Context, r contract.Run, cause err
 // Delivery can be followed by an external merge. Never infer that from a
 // vanished source branch or from the local delivery gate alone.
 func (c *Client) CheckMerge(ctx context.Context, r contract.Run) (MR, error) {
-	p, g := r.Publication, r.Profile.GitLab
+	p, g := r.Publication, r.Profile.Forge()
 	var mr MR
 	if err := c.request(ctx, g, "GET", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), nil, &mr); err != nil {
 		return MR{}, err
@@ -474,7 +485,7 @@ func (c *Client) Observe(ctx context.Context, r contract.Run, ready bool) (bool,
 	return c.observe(ctx, r, ready, true)
 }
 func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bool) (bool, error) {
-	g := r.Profile.GitLab
+	g := r.Profile.Forge()
 	p := r.Publication
 	if p == nil || g == nil {
 		return false, fmt.Errorf("отсутствует публикация")
@@ -489,14 +500,14 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 	}
 	p.MergeStatus = mr.MergeStatus
 	p.StaleReason = ""
-	sha, err := c.branch(ctx, g, r.Branch)
+	sha, err := c.backend(g).branch(ctx, g, r.Branch)
 	if err != nil {
 		return false, err
 	}
 	if sha != r.CandidateSHA {
 		return false, contract.Fail("evidence_stale", "source SHA изменился")
 	}
-	target, err := c.branch(ctx, g, g.TargetBranch)
+	target, err := c.backend(g).branch(ctx, g, g.TargetBranch)
 	if err != nil {
 		return false, err
 	}
@@ -525,53 +536,82 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 		}
 		return false, c.save(ctx, r.ID, p)
 	}
-	chosen, err := c.latestPipeline(ctx, r, p.MRIID, target)
-	if err != nil {
-		return false, err
-	}
-	if chosen == nil {
-		p.Status = "waiting"
+	p.TargetSHA = target
+	all := false
+	if g.SkipCI {
+		p.Status = "skipped"
+		p.Outcome = "disabled"
+		p.ObservedAt = contract.Now()
+		p.Jobs = nil
 		p.PipelineID = 0
 		p.PipelineSHA = ""
-		p.Jobs = nil
-		p.ObservedAt = contract.Now()
-		return wait()
-	}
-	pipeline, err := c.pipelineDetail(ctx, r, *chosen, false)
-	if err != nil {
-		return false, err
-	}
-	chosen = &pipeline
-	p.PipelineID = chosen.ID
-	p.PipelineSHA = chosen.SHA
-	p.TargetSHA = target
-	p.Status = chosen.Status
-	p.Jobs = nil
-	p.ObservedAt = contract.Now()
-	jobs, err := c.graph(ctx, g, *chosen)
-	if err != nil {
-		var ce *contract.Error
-		if errors.As(err, &ce) && ce.Code == "ci_graph_pending" {
-			return wait()
-		}
-		return false, err
-	}
-	v := selectJobs(g, *chosen, jobs)
-	p.Jobs = v.states
-	p.Evidence = v.evidence
-	p.Outcome = v.outcome
-	all := v.outcome == "passed"
-	if !r.RefreshOnly && !all {
-		if _, err = wait(); err != nil {
+		all = true
+	} else if g.GitHub != nil {
+		if err := c.actions(ctx, r, p); err != nil {
 			return false, err
 		}
-		switch v.outcome {
-		case "code_failure":
-			return false, c.failure(ctx, r, v.failed)
-		case "pending":
+		all = p.Outcome == "passed"
+		if !all && !r.RefreshOnly {
+			if _, err = wait(); err != nil {
+				return false, err
+			}
+			if p.Outcome == "code_failure" {
+				return false, c.githubFailure(ctx, r, p)
+			}
+			if p.Outcome != "pending" {
+				return false, contract.Fail("ci_"+p.Outcome, "GitHub Actions: "+p.Outcome)
+			}
 			return false, nil
-		default:
-			return false, contract.Fail("ci_"+v.outcome, "GitLab CI: "+v.outcome)
+		}
+	} else {
+		chosen, err := c.latestPipeline(ctx, r, p.MRIID, target)
+		if err != nil {
+			return false, err
+		}
+		if chosen == nil {
+			p.Status = "waiting"
+			p.PipelineID = 0
+			p.PipelineSHA = ""
+			p.Jobs = nil
+			p.ObservedAt = contract.Now()
+			return wait()
+		}
+		pipeline, err := c.pipelineDetail(ctx, r, *chosen, false)
+		if err != nil {
+			return false, err
+		}
+		chosen = &pipeline
+		p.PipelineID = chosen.ID
+		p.PipelineSHA = chosen.SHA
+		p.TargetSHA = target
+		p.Status = chosen.Status
+		p.Jobs = nil
+		p.ObservedAt = contract.Now()
+		jobs, err := c.graph(ctx, g, *chosen)
+		if err != nil {
+			var ce *contract.Error
+			if errors.As(err, &ce) && ce.Code == "ci_graph_pending" {
+				return wait()
+			}
+			return false, err
+		}
+		v := selectJobs(g, *chosen, jobs)
+		p.Jobs = v.states
+		p.Evidence = v.evidence
+		p.Outcome = v.outcome
+		all = v.outcome == "passed"
+		if !r.RefreshOnly && !all {
+			if _, err = wait(); err != nil {
+				return false, err
+			}
+			switch v.outcome {
+			case "code_failure":
+				return false, c.failure(ctx, r, v.failed)
+			case "pending":
+				return false, nil
+			default:
+				return false, contract.Fail("ci_"+v.outcome, "GitLab CI: "+v.outcome)
+			}
 		}
 	}
 	if all && (ready || r.RefreshOnly) {
@@ -601,6 +641,9 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 			return false, c.save(ctx, r.ID, p)
 		}
 		if mr.Draft {
+			if mr.MergeStatus == "conflict" {
+				return false, contract.Fail("evidence_stale", "merge conflict")
+			}
 			if !canWrite {
 				return false, c.save(ctx, r.ID, p)
 			}
@@ -609,8 +652,7 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 			if err = c.save(ctx, r.ID, p); err != nil {
 				return false, err
 			}
-			title := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(mr.Title, "Draft:"), "WIP:"))
-			if err = c.request(ctx, g, "PUT", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), map[string]any{"title": title}, nil); err != nil {
+			if err = c.backend(g).draft(ctx, g, mr, false); err != nil {
 				return false, c.withholdDelivery(ctx, r, err)
 			}
 			ok, err := c.observe(ctx, r, ready, false)
@@ -646,9 +688,32 @@ func mergePending(status string) bool {
 
 func gitEnvironment(dir string, g *contract.GitLab) ([]string, error) {
 	askpass := filepath.Join(dir, "execution", "git-askpass.sh")
-	if err := process.Atomic(askpass, []byte("#!/bin/sh\ncase \"$1\" in *Username*) printf '%s' oauth2 ;; *) printf '%s' \"$REVIEWLOOP_GIT_TOKEN\" ;; esac\n"), 0700); err != nil {
+	username := "oauth2"
+	if g.GitHub != nil {
+		username = "x-access-token"
+	}
+	if err := process.Atomic(askpass, []byte("#!/bin/sh\ncase \"$1\" in *Username*) printf '%s' "+username+" ;; *) printf '%s' \"$REVIEWLOOP_GIT_TOKEN\" ;; esac\n"), 0700); err != nil {
 		return nil, err
 	}
 	env := process.Env(map[string]string{"GIT_ASKPASS": askpass, "GIT_TERMINAL_PROMPT": "0", "REVIEWLOOP_GIT_TOKEN": os.Getenv(g.AuthEnv), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
 	return env, nil
+}
+
+// CheckDraftCI is the read-only preflight for the whole release set.
+func (c *Client) CheckDraftCI(ctx context.Context, r contract.Run) error {
+	p := r.Publication
+	if p == nil || p.Outcome != "passed" || p.CandidateSHA != r.CandidateSHA || r.Profile.GitLab == nil || r.Profile.GitLab.SkipCI {
+		return contract.Fail("evidence_stale", "workspace requires verified GitLab CI")
+	}
+	if err := c.confirmCI(ctx, r, p, true); err != nil {
+		return err
+	}
+	mr, err := c.recheckRefs(ctx, r)
+	if err != nil {
+		return err
+	}
+	if !mr.Draft {
+		return contract.Fail("evidence_stale", "workspace MR must still be Draft")
+	}
+	return nil
 }

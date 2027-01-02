@@ -31,7 +31,7 @@ func (s *Service) watchFeedback() {
 func (s *Service) pollFeedback(ctx context.Context, now time.Time, next map[string]time.Time) error {
 	rows, err := s.Store.DB.QueryContext(ctx, `SELECT r.data FROM runs r LEFT JOIN batches b ON b.id=json_extract(CAST(r.data AS TEXT),'$.batch_id')
  WHERE json_extract(CAST(r.data AS TEXT),'$.status')='delivered'
- AND json_extract(CAST(r.data AS TEXT),'$.profile.gitlab.watch_seconds')>0
+ AND coalesce(json_extract(CAST(r.data AS TEXT),'$.profile.gitlab.watch_seconds'),json_extract(CAST(r.data AS TEXT),'$.profile.github.watch_seconds'))>0
  AND COALESCE(json_extract(CAST(b.data AS TEXT),'$.paused'),0)=0`)
 	if err != nil {
 		return err
@@ -59,7 +59,7 @@ func (s *Service) pollFeedback(ctx context.Context, now time.Time, next map[stri
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		next[r.ID] = now.Add(time.Duration(r.Profile.GitLab.WatchSeconds) * time.Second)
+		next[r.ID] = now.Add(time.Duration(r.Profile.Forge().WatchSeconds) * time.Second)
 		poll, cancel := context.WithTimeout(ctx, 30*time.Second)
 		_, err := s.action(poll, r.ID, contract.Action{OperationID: contract.ID(), Action: "feedback", ExpectedRevision: r.Revision}, true)
 		cancel()

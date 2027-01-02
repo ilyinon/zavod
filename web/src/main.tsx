@@ -52,6 +52,11 @@ const actionLabels: Record<string, string> = {
   feedback: "Обработать замечания MR",
   accept: "Подтвердить критерий",
 };
+function actionName(run: Run, action: string) {
+  if(run.profile.github && action==="feedback") return "Обработать замечания PR";
+  if(run.profile.github && action==="refresh_remote") return "Обновить GitHub";
+  return actionLabels[action] ?? action;
+}
 const budgetLabels: Record<string, string> = {
   wall_seconds: "Общее время, с",
   active_seconds: "Активное время, с",
@@ -175,14 +180,14 @@ function RunOverview({ run, onAction, onNode }: {
     <section className="run-overview" aria-label="Состояние запуска">
       <div className="heading-row">
         <div className="run-heading">
-          <h1>{run.key}</h1>
+          <h1>{run.key}{run.member && " · " + run.member.name}</h1>
           <span className="repository-name" title={run.repo}>{run.repo.split("/").at(-1)}</span>
         </div>
         <div className="run-current">
           <Badge status={run.status} />
           {!isComplete && <span className="run-stage">{label(run.phase)}</span>}
           {run.status === "delivered" && run.publication?.mr_url && (
-            <a href={run.publication.mr_url} target="_blank" rel="noreferrer">MR !{run.publication.mr_iid} ↗</a>
+            <a href={run.publication.mr_url} target="_blank" rel="noreferrer">{run.profile.github ? "PR #" : "MR !"}{run.publication.mr_iid} ↗</a>
           )}
           {run.allowed_actions.includes("cancel") && (
             <button className="run-control" onClick={() => onAction("cancel")}><Icon name="stop" size={15} /> Остановить</button>
@@ -239,7 +244,7 @@ function RunOverview({ run, onAction, onNode }: {
               className={["extend", "approve_plan", "check_changes", "publish", "resume"].includes(action) ? "primary" : ""}
               onClick={() => onAction(action)}
             >
-              {actionLabels[action] ?? action}
+              {actionName(run, action)}
             </button>
           ))}
         </div>
@@ -397,7 +402,7 @@ function App() {
                 aria-current={run?.id === r.id ? "true" : undefined}
                 onClick={() => selectRun(r.id)}
               >
-                <span className="run-key">{r.key}</span>
+                <span className="run-key">{r.key}{r.member && " · " + r.member.name}</span>
                 <span className="run-description">
                   {r.repo.split("/").at(-1)}
                 </span>
@@ -437,6 +442,7 @@ function App() {
           )}
           {run && (
             <>
+              {run.member && !sequence && <WorkspacePanel batch={snapshot.data?.batches.find(b => b.id === run.batch_id)} runs={runs} selected={run.id} onSelect={selectRun} />}
               <RunOverview
                 key={run.id}
                 run={run}
@@ -551,7 +557,7 @@ function App() {
       </div>
       {modal && (
         <Modal
-          title={modal === "new" ? "Новый запуск" : actionLabels[modal]}
+          title={modal === "new" ? "Новый запуск" : run ? actionName(run, modal) : actionLabels[modal]}
           onClose={() => setModal(null)}
         >
           {modal === "new" ? (
@@ -603,9 +609,22 @@ function Modal({
     </dialog>
   );
 }
-function NewRun({ onCreated }: { onCreated: (id: string) => void }) {
+function NewRun({onCreated}: {onCreated: (id: string) => void}) {
+  const [mode, change] = useState("local");
+  return <>
+    <div className="project-modes" role="group" aria-label="Тип проекта">
+      {[["local", "Local", "GitHub или Git"], ["project", "Project", "Jira + GitLab"], ["workspace", "Workspace", "Несколько репозиториев"]].map(([id,title,detail]) =>
+        <button key={id} type="button" aria-pressed={mode === id} onClick={() => change(id)}>
+          <strong>{title}</strong><small>{detail}</small>
+        </button>)}
+    </div>
+    {mode === "workspace" ? <WorkspaceForm onCreated={onCreated}/> : <SingleRun key={mode} project={mode === "project"} onCreated={onCreated}/>}
+  </>;
+}
+function SingleRun({ project, onCreated }: { project: boolean; onCreated: (id: string) => void }) {
   const cache = useQueryClient();
   const [profile, setProfile] = useState<Profile | undefined>();
+  const [fromIssue, setIssue] = useState(false);
   const [fileError, setFileError] = useState("");
   const operation = useRef(crypto.randomUUID());
   const mutation = useMutation({
@@ -620,8 +639,8 @@ function NewRun({ onCreated }: { onCreated: (id: string) => void }) {
       onSubmit={(event) => {
         event.preventDefault();
         const fields = new FormData(event.currentTarget);
-        if (!profile) {
-          setFileError("Выбери JSON профиля.");
+        if (!profile || (project && (!profile.sources || profile.github)) || (fromIssue && !profile.github)) {
+          setFileError(!profile ? "Выбери JSON профиля." : project ? "Для Project нужен профиль с источником Jira." : "Для импорта Issue нужен профиль GitHub.");
           return;
         }
         mutation.mutate({
@@ -629,7 +648,9 @@ function NewRun({ onCreated }: { onCreated: (id: string) => void }) {
           key: fields.get("key"),
           repo: fields.get("repo"),
           base: fields.get("base"),
-          task_text: fields.get("task"),
+          task_text: fields.get("task") ?? "",
+          github_issue: fromIssue ? Number(fields.get("issue")) : undefined,
+          import_jira: project,
           task_source_label: "dashboard",
           bugfix: fields.get("bugfix") === "on",
           profile,
@@ -654,7 +675,9 @@ function NewRun({ onCreated }: { onCreated: (id: string) => void }) {
         Базовая ветка
         <input name="base" defaultValue="HEAD" required />
       </label>
-      <label>
+      {project ? <p className="muted">Описание и документы будут загружены по ключу Jira из источников профиля.</p> : <>
+      <label className="checkbox"><input type="checkbox" checked={fromIssue} onChange={e=>setIssue(e.target.checked)}/> Импортировать GitHub Issue</label>
+      {fromIssue ? <label>Номер Issue<input type="number" min={1} required name="issue" /></label> : <label>
         Задача
         <textarea
           name="task"
@@ -662,7 +685,7 @@ function NewRun({ onCreated }: { onCreated: (id: string) => void }) {
           required
           placeholder="Требуемое поведение и критерии проверки"
         />
-      </label>
+      </label>}</>}
       <label>
         Профиль моделей
         <input
@@ -694,8 +717,7 @@ function NewRun({ onCreated }: { onCreated: (id: string) => void }) {
         <input name="bugfix" type="checkbox" /> Исправление ошибки · начать с регрессионного теста (нужен regression_image)
       </label>
       <label className="checkbox">
-        <input name="publish" type="checkbox" /> Разрешить публикацию MR через
-        GitLab
+        <input name="publish" type="checkbox" disabled={!profile?.github && !profile?.gitlab}/> {!profile?.github && !profile?.gitlab ? "Опубликовать после проверки · добавь GitHub или GitLab в профиль" : profile?.github ? "Разрешить публикацию PR через GitHub" : "Разрешить публикацию MR через GitLab"}
       </label>
       <ErrorMessage error={fileError || mutation.error} />
       <button type="submit" className="primary" disabled={mutation.isPending}>
@@ -803,7 +825,7 @@ function ActionForm({
       }}
     >
       {(action === "revalidate" || action === "re_review") && (
-        <p>Запуск продолжится с расходом бюджета. Если включена публикация, контроллер сможет обновить MR.</p>
+        <p>Запуск продолжится с расходом бюджета. Если включена публикация, контроллер сможет обновить {run.profile.github ? "PR" : "MR"}.</p>
       )}
       {action === "set_review_mode" && (
         <>
@@ -827,7 +849,7 @@ function ActionForm({
         </p>
       )}
       {action === "feedback" && (
-        <p>Завод прочитает обсуждения MR. Режим профиля определяет, какие замечания попадут на ручное рассмотрение, а какие запустят исправление и обновление ветки.</p>
+        <p>Завод прочитает обсуждения {run.profile.github ? "PR" : "MR"}. Режим профиля определяет, какие замечания попадут на ручное рассмотрение, а какие запустят исправление и обновление ветки.</p>
       )}
       {action === "accept" && (
         <>
@@ -922,7 +944,7 @@ function ActionForm({
             mutation.error.code === "revision_conflict")
         }
       >
-        {mutation.isPending ? "Применение…" : action === "set_review_mode" ? "Сохранить режим" : action === "extend" ? "Применить и продолжить" : actionLabels[action]}
+        {mutation.isPending ? "Применение…" : action === "set_review_mode" ? "Сохранить режим" : action === "extend" ? "Применить и продолжить" : actionName(run, action)}
       </button>
     </form>
   );
@@ -1147,7 +1169,7 @@ function Logs({ run, jobId }: { run: Run; jobId?: string }) {
       })) ?? []),
   ];
   function logLabel(a: (typeof choices)[number]) {
-    if (a.kind === "mr_description") return "Черновик описания MR";
+    if (a.kind === "mr_description") return run.profile.github ? "Черновик описания PR" : "Черновик описания MR";
     const role = jobs.data?.find((job) => job.id === a.job_id)?.role;
     if (a.kind === "skill_selection") return "Скиллы · " + label(role ?? "агент");
     return a.kind === "provider_log" ? label(role ?? a.kind) : a.kind;
@@ -1252,14 +1274,14 @@ function Publication({ run }: { run: Run }) {
       <h3>Готовность к доставке</h3>
       {run.review_notes?.some(n => n.pending) && (
         <details open={run.stop?.category === "clarification_required"}>
-          <summary>Замечания MR в работе</summary>
+          <summary>Замечания {run.profile.github ? "PR" : "MR"} в работе</summary>
           {run.review_notes.filter(n => n.pending).map(n =>
             <p key={n.note_id}><code>#{n.note_id} · {n.head_sha.slice(0, 8)}</code> {n.text}</p>)}
         </details>
       )}
       {run.review_notes?.some(n => n.suggestion) && (
         <details>
-          <summary>Замечания MR для ручного рассмотрения</summary>
+          <summary>Замечания {run.profile.github ? "PR" : "MR"} для ручного рассмотрения</summary>
           {run.review_notes.filter(n => n.suggestion).map((n, index) =>
             <p key={index}><code>#{n.note_id} · {n.head_sha.slice(0, 8)} · {n.category}</code> {n.text}</p>)}
         </details>
@@ -1279,11 +1301,11 @@ function Publication({ run }: { run: Run }) {
             </tr>
           ))}
           <tr>
-            <td>Merge Request</td>
+            <td>{run.profile.github ? "Pull Request" : "Merge Request"}</td>
             <td>
               {p?.mr_url ? (
                 <a href={p.mr_url} target="_blank" rel="noreferrer">
-                  MR !{p.mr_iid} ↗
+                  {run.profile.github ? "PR #" : "MR !"}{p.mr_iid} ↗
                 </a>
               ) : (
                 "Ожидает публикации"
@@ -1291,9 +1313,9 @@ function Publication({ run }: { run: Run }) {
             </td>
           </tr>
           <tr>
-            <td>Pipeline</td>
+            <td>{run.profile.github ? "Actions" : "Pipeline"}</td>
             <td>
-              {p?.pipeline_id ? `#${p.pipeline_id} · ${p.status}` : "Ожидается"}
+              {p?.ci_outcome === "disabled" ? "Отключено профилем" : p?.pipeline_id ? `#${p.pipeline_id} · ${p.status}` : "Ожидается"}
             </td>
           </tr>
           {run.profile.criteria?.map(c => (
@@ -1303,8 +1325,8 @@ function Publication({ run }: { run: Run }) {
             </tr>
           ))}
           {run.next_poll_at_ms && run.status === "queued" && <tr><td>Следующая проверка CI</td><td>{new Date(run.next_poll_at_ms).toLocaleTimeString("ru")}</td></tr>}
-          {p?.ci_outcome && <tr><td>Обязательные проверки CI</td><td>{p.ci_outcome === "passed" ? "Пройдены" : p.ci_outcome}</td></tr>}
-          {p?.merge_status && <tr><td>GitLab</td><td>{p.merge_status === "not_approved" ? "Ждёт одобрения" : p.ready && p.merge_status === "mergeable" ? "Можно сливать" : p.merge_status}</td></tr>}
+          {p?.ci_outcome && <tr><td>Обязательные проверки CI</td><td>{p.ci_outcome === "passed" ? "Пройдены" : p.ci_outcome === "disabled" ? "Отключены" : p.ci_outcome}</td></tr>}
+          {p?.merge_status && <tr><td>{run.profile.github ? "GitHub" : "GitLab"}</td><td>{p.merge_status === "not_approved" ? "Ждёт одобрения" : p.ready && p.merge_status === "mergeable" ? "Можно сливать" : p.merge_status}</td></tr>}
           {Object.entries(p?.jobs ?? {}).map(([name, status]) => (
             <tr key={name}>
               <td>
@@ -1332,6 +1354,85 @@ function Publication({ run }: { run: Run }) {
     </>
   );
 }
+function WorkspaceForm({onCreated}: {onCreated: (id: string) => void}) {
+  const [manifest, setManifest] = useState<{key?: string; task_text?: string; sources?: unknown; components?: {name: string}[]}>();
+  const [problem, setProblem] = useState("");
+  const cache = useQueryClient();
+  const operation = useRef(crypto.randomUUID());
+  const create = useMutation({
+    mutationFn: async (data: unknown) => {
+      const receipt = await api<{batch_id: string}>("/workspaces", data);
+      return api<Batch>("/batches/" + receipt.batch_id);
+    },
+    onSuccess: async b => { await cache.invalidateQueries(); onCreated(b.run_ids[0]); },
+  });
+  return <form onSubmit={event => {
+    event.preventDefault();
+    if (!manifest) return;
+    const data = new FormData(event.currentTarget);
+    create.mutate({...manifest, key:data.get("key"), operation_id:operation.current,
+      task_text:manifest.sources ? undefined : data.get("task"), publish:data.has("publish")});
+  }}>
+    <label>Манифест Workspace
+      <input required type="file" accept=".json,application/json" onChange={async e=>{
+        setManifest(undefined);
+        const file=e.target.files?.[0];
+        if(!file) return;
+        try {
+          const input=JSON.parse(await file.text());
+          if (!Array.isArray(input?.components) || !input.components.length ||
+            !input.components.every((c:{name?:string})=>typeof c?.name==="string")) throw Error();
+          setManifest(input); setProblem("");
+        } catch {setProblem("Проверь JSON и список components.");}
+      }}/>
+    </label>
+    <p className="muted">Укажи в JSON абсолютные пути на компьютере контроллера. Общие команды ревью, проверки API и интеграции выполняются на хосте. Используй только доверенный манифест.</p>
+    {manifest && <>
+      <p>{manifest.components?.map(c=>c.name).join(" · ")}</p>
+      <label>Ключ задачи<input required name="key" defaultValue={manifest.key}/></label>
+      {manifest.sources ? <p>Общие требования будут загружены из Jira.</p> :
+        <label>Общая задача<textarea required rows={4} name="task" defaultValue={manifest.task_text}/></label>}
+      <label className="checkbox"><input type="checkbox" name="publish"/> Разрешить публикацию всех MR с обязательным GitLab CI</label>
+    </>}
+    <ErrorMessage error={problem || create.error}/>
+    <button type="submit" className="primary" disabled={!manifest || create.isPending}>Запустить Workspace</button>
+  </form>;
+}
+
+function WorkspacePanel({batch,runs,selected,onSelect}: {batch?:Batch; runs:Run[];selected:string;onSelect:(id:string)=>void}) {
+  const [artifact, setArtifact] = useState("");
+  const w=batch?.workspace;
+  if(!batch || !w) return null;
+  const nodes=batch.run_ids.map(id=>runs.find(r=>r.id===id)).filter((r):r is Run=>!!r);
+  const levels = new Map<string, number>();
+  nodes.forEach(r => levels.set(r.member!.name, Math.max(0,...(r.member!.depends_on??[]).map(d=>(levels.get(d)??0)+1))));
+  const waiting=nodes.some(r=>["cancelled","failed","attention_required","interrupted"].includes(r.status));
+  return <section className="workspace-panel" aria-label="Граф Workspace">
+    <strong>Workspace · {w.key}</strong> · {waiting ? "Нужно действие" : label(w.status)} {batch.paused && " · Пауза"}
+    <div className="workspace-flow">
+      {[...new Set(levels.values())].sort((a,b)=>a-b).map(level=>
+        <div key={level} className="workspace-level">
+          {nodes.filter(r=>levels.get(r.member!.name)===level).map(r=>
+            <div className="workspace-node" key={r.id}>
+              <button aria-pressed={r.id===selected} onClick={()=>onSelect(r.id)}>
+                <strong>{r.member!.name}</strong>
+                {r.member?.depends_on?.length ? <small>После {r.member.depends_on.join(", ")}</small> : null}
+                <span>{label(r.status)}</span><code>{r.candidate_sha.slice(0,8)}</code>
+              </button>
+              {r.publication?.mr_url && <a href={r.publication.mr_url} target="_blank" rel="noreferrer">MR !{r.publication.mr_iid} · CI {r.publication.status}</a>}
+            </div>)}
+        </div>)}
+    </div>
+    {w.message && <p role="alert">{w.message} · После исправления продолжи очередь.</p>}
+    <details><summary>Общий план и проверки</summary>
+      <pre>{w.plan}</pre>
+      {w.artifacts?.map((a,i)=><button key={a} aria-pressed={artifact===a} onClick={()=>setArtifact(artifact===a ? "" : a)}>{["Ревью","Контракты","Интеграция"][i]}</button>)}
+      {artifact && w.artifacts?.includes(artifact) && <ArtifactView key={artifact} id={artifact}/>}
+      {w.verified_set && <p>Проверенный набор · <code>{w.verified_set.slice(0,12)}</code></p>}
+    </details>
+  </section>;
+}
+
 function BatchItem({
   batch,
   runs,
@@ -1356,7 +1457,7 @@ function BatchItem({
     <details>
       <summary>
         {batch.title || batch.id.slice(0, 8)} ·{" "}
-        {batch.paused ? "Пауза" : "Активна"}
+        {batch.paused ? "Пауза" : batch.workspace ? label(batch.workspace.status) : "Активна"}
       </summary>
       <button disabled={mutation.isPending} onClick={() => mutation.mutate()}>
         {batch.paused ? "Продолжить очередь" : "Пауза очереди"}
@@ -1364,7 +1465,7 @@ function BatchItem({
       <ErrorMessage error={mutation.error} />
       {batch.run_ids.map((id) => (
         <button className="batch-run" key={id} onClick={() => onSelect(id)}>
-          {runs.find((run) => run.id === id)?.key ?? id}
+          {runs.find(run => run.id === id)?.member?.name ?? runs.find(run => run.id === id)?.key ?? id}
         </button>
       ))}
     </details>

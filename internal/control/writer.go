@@ -161,6 +161,27 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 			return inactive(r)
 		}
 	}
+	if transition && r.Member != nil {
+		b, peers, readErr := s.Store.Workspace(ctx, r.BatchID)
+		if readErr != nil {
+			return retry(readErr)
+		}
+		if b.Workspace.Status != "delivered" {
+			return inactive(r)
+		}
+		for _, peer := range peers {
+			if peer.Status != "delivered" || peer.Publication == nil || !peer.Publication.Ready || peer.Gates["publication"].SHA != peer.CandidateSHA {
+				return inactive(r)
+			}
+			mr, err := s.Engine.Publication.CheckMerge(ctx, peer)
+			if err != nil {
+				return retry(err)
+			}
+			if mr.State != "merged" && (e.Kind == "done" || mr.State != "opened" || !mr.Reviewable()) {
+				return finish("pending", "awaiting all workspace MRs", time.Minute)
+			}
+		}
+	}
 	fresh, err := s.Store.Get(ctx, e.RunID)
 	if err != nil {
 		return err

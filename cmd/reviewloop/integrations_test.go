@@ -85,3 +85,25 @@ func TestIntegrationExamplesAndShutdown(t *testing.T) {
 		t.Fatal("background workers did not shut down")
 	}
 }
+
+func TestWorkspaceCLIManifest(t *testing.T) {
+	manifest, err := readWorkspace("../../examples/workspace.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Components) != 3 || manifest.Publish || !manifest.Checks.ReviewByModel {
+		t.Fatal("unexpected defaults")
+	}
+	for _, m := range manifest.Components {
+		if !filepath.IsAbs(m.Repo) || !filepath.IsAbs(m.Profile) {
+			t.Fatal("unresolved path", m.Name)
+		}
+		p, err := readProfile(m.Profile)
+		if err != nil || p.GitLab == nil {
+			t.Fatal(m.Name, err)
+		}
+	}
+	if _, err := readWorkspace("../../examples/profile.github.json"); err == nil {
+		t.Fatal("accepted profile as a manifest")
+	}
+}

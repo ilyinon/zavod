@@ -69,6 +69,16 @@ func (e *Engine) mrDraft(ctx context.Context, r contract.Run) (contract.Artifact
 	if p := r.Publication; r.Publish && p != nil && p.Ready && p.CandidateSHA == r.CandidateSHA && p.PipelineID > 0 {
 		ci = fmt.Sprintf("обязательные задания прошли в pipeline %d", p.PipelineID)
 	}
-	text := fmt.Sprintf("## Изменения по оценке автора\n\n%.4000s\n\n## Проверки для %s\n\n- Ревью кода пройдено\n- Обязательные проверки пройдены (%s)\n- GitLab CI — %s\n", strings.TrimSpace(result.Summary), r.CandidateSHA, strings.Join(checks, ", "), ci)
+	label := "GitLab CI"
+	if r.Profile.GitHub != nil {
+		label = "GitHub Actions"
+		if r.Publication != nil && r.Publication.Ready && r.Publication.Outcome == "passed" {
+			ci = "обязательные задания прошли"
+		}
+	}
+	if g := r.Profile.Forge(); g != nil && g.SkipCI {
+		ci = "отключено профилем"
+	}
+	text := fmt.Sprintf("## Изменения по оценке автора\n\n%.4000s\n\n## Проверки для %s\n\n- Ревью кода пройдено\n- Обязательные проверки пройдены (%s)\n- %s — %s\n", strings.TrimSpace(result.Summary), r.CandidateSHA, strings.Join(checks, ", "), label, ci)
 	return e.Store.File(r.ID, "", "mr_description", []byte(text), e.secrets(r))
 }

@@ -36,7 +36,7 @@ func enqueueJira(ctx context.Context, tx *sql.Tx, r contract.Run) error {
 			return err
 		}
 	}
-	if r.Status == "running" && r.Phase == "implement" && (!r.Profile.HumanValidatePlan || r.Gates["human_plan"].Target == r.PlanVersion) && (!r.Bugfix || r.RegressionProof != "") {
+	if (r.Member == nil || r.Member.Lead) && r.Status == "running" && r.Phase == "implement" && (!r.Profile.HumanValidatePlan || r.Gates["human_plan"].Target == r.PlanVersion) && (!r.Bugfix || r.RegressionProof != "") {
 		if err := add("progress", "start"); err != nil {
 			return err
 		}
@@ -51,7 +51,7 @@ func enqueueJira(ctx context.Context, tx *sql.Tx, r contract.Run) error {
 	if err := add("link", strconv.Itoa(p.MRIID)); err != nil {
 		return err
 	}
-	if r.Status == "delivered" && p.Ready && p.CandidateSHA == r.CandidateSHA && r.Gates["publication"].SHA == r.CandidateSHA {
+	if (r.Member == nil || r.Member.Lead) && r.Status == "delivered" && p.Ready && p.CandidateSHA == r.CandidateSHA && r.Gates["publication"].SHA == r.CandidateSHA {
 		if err := add("review", r.CandidateSHA); err != nil {
 			return err
 		}

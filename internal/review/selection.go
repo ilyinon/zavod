@@ -13,14 +13,14 @@ import (
 
 // Signals keeps direct evidence separate from task prose and project hints.
 type Signals struct {
-	MultipleSources, Criteria             bool
-	Recheck, Stalled                      bool
-	Task, Plan, Feedback                  string
-	Topics                                map[string]contract.SkillTopic
-	Paths, Imports                        []string
-	GoModule, Concurrent, Fuzz            bool
-	Bugfix, CIFailure, MRFeedback, GitLab bool
-	ExtraContext, FailureHistory, Repair  bool
+	MultipleSources, Criteria                     bool
+	Recheck, Stalled                              bool
+	Task, Plan, Feedback                          string
+	Topics                                        map[string]contract.SkillTopic
+	Paths, Imports                                []string
+	GoModule, Concurrent, Fuzz                    bool
+	Bugfix, CIFailure, MRFeedback, GitLab, GitHub bool
+	ExtraContext, FailureHistory, Repair          bool
 }
 
 type Selection struct {
@@ -45,6 +45,8 @@ var defaults = map[string][]string{
 var goMention = regexp.MustCompile(`(^|[^\pL\pN])(Go|[[:alnum:]_]+\.go)([^\pL\pN]|$)`)
 
 var keywords = map[string][]string{
+	"frontend":                 {"frontend", "фронтенд", "react", "vue", "typescript", "playwright"},
+	"frontend_testing":         {"playwright", "vitest", "testing library", "e2e ui"},
 	"go_dependencies":          {"go mod", "go sum", "go work", "go modules", "go dependencies", "go dependency", "go get", "go vendor", "зависимости go", "зависимостей go"},
 	"flaky_tests":              {"flaky", "flakiness", "flaking", "intermittent test", "unstable test", "флаки", "плавающий тест", "нестабильные тесты", "нестабильный тест"},
 	"temporal_replay":          {"workflow replay", "replay workflow", "temporal replay", "workflow history", "workflow histories", "nondeterminism", "реплей workflow", "история workflow"},
@@ -183,6 +185,11 @@ func (r Registry) Select(role string, s Signals) []Selection {
 		switch {
 		case strings.HasSuffix(base, ".go"), base == "go.mod", base == "go.work", base == "go.sum", base == "go.work.sum":
 			add("go", "path", 80)
+		case base == "package.json", strings.HasSuffix(base, ".tsx"), strings.HasSuffix(base, ".jsx"), strings.HasSuffix(base, ".vue"), strings.HasSuffix(base, ".css"), strings.HasSuffix(base, ".ts"):
+			add("frontend", "path", 80)
+			if role == "author" || role == "review_correctness" {
+				add("frontend_testing", "path", 75)
+			}
 		case strings.HasSuffix(base, ".proto"):
 			add("grpc", "path", 80)
 		case strings.HasSuffix(base, ".yaml"), strings.HasSuffix(base, ".yml"):
@@ -262,8 +269,12 @@ func (r Registry) Select(role string, s Signals) []Selection {
 			if s.CIFailure {
 				source = "ci_failure"
 			}
-			event("gitlab_ci", source)
-			event("gitlab_ci_repair", source)
+			if s.GitHub {
+				event("github_actions", source)
+			} else {
+				event("gitlab_ci", source)
+				event("gitlab_ci_repair", source)
+			}
 		}
 		if s.CIFailure || s.Repair || s.FailureHistory {
 			event("failure_learning", "failure")

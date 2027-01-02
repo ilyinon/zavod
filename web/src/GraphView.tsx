@@ -12,6 +12,7 @@ const gateLabels: Record<string, string> = {
   "gate-human_plan": "Одобрение плана",
   "gate-checks": "Результат проверок",
   "gate-code": "Принятое ревью кода",
+  "gate-workspace": "Общие проверки Workspace",
   "gate-publication": "Подтверждение доставки",
 };
 const reviewOrder = [...reviewRoles, "test_generator", "adjudicator"];

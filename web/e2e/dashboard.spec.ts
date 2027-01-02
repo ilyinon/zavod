@@ -378,3 +378,56 @@ test("exhausted budgets show live totals and submit together", async ({ page }) 
     }),
   ]);
 });
+
+test("project modes isolate inputs and require explicit workspace publication", async ({page}) => {
+  await page.goto("/");
+  await page.getByRole("button", {name:"Новый запуск"}).click();
+  const form = page.getByRole("dialog");
+  await form.getByLabel("Импортировать GitHub Issue").check();
+  await expect(form.getByLabel("Номер Issue")).toBeVisible();
+  await form.getByRole("button", {name:/Project/}).click();
+  await expect(form.getByText(/загружены по ключу Jira/)).toBeVisible();
+  await expect(form.getByLabel("Номер Issue")).toHaveCount(0);
+  await form.getByRole("button", {name:/Workspace/}).click();
+  await form.getByLabel("Манифест Workspace").setInputFiles({
+    name:"manifest.json",mimeType:"application/json",
+    buffer:Buffer.from(JSON.stringify({key:"WS-1",publish:true,sources:{},components:[{name:"api"},{name:"web"}]})),
+  });
+  await expect(form.getByText("api · web")).toBeVisible();
+  await expect(form.getByLabel(/Разрешить публикацию/)).not.toBeChecked();
+  await page.route("**/api/v1/workspaces", route=>route.fulfill({status:400,json:{message:"test rejected"}}));
+  const posted=page.waitForRequest("**/api/v1/workspaces");
+  await form.getByRole("button", {name:"Запустить Workspace"}).click();
+  expect((await posted).postDataJSON()).toMatchObject({key:"WS-1",publish:false});
+});
+
+test("workspace graph shows dependencies, the plan and CI for each MR", async ({page})=>{
+  await page.route("**/api/v1/snapshot", async route => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    const base = snapshot.runs[0];
+    const plan = "1. api — Добавить version в GET /health\n2. worker — Проверить версию при старте (после api)\n3. web — Показать версию в панели (после api)";
+    snapshot.runs = ["api", "worker", "web"].map((name, i) => ({
+      ...base, id: i ? name : base.id, key: "OPS-142", batch_id: "group",
+      member: { name, depends_on: i ? ["api"] : [] },
+      status: i === 2 ? "queued" : "workspace_ci",
+      candidate_sha: ["bb4d6912", "765cf927", "9f36b8ec"][i],
+      phase: "await_ci", stop: null, allowed_actions: [],
+      publication: {mr_url:"https://gitlab.example.org/"+name+"/-/merge_requests/12", mr_iid:12, status:i===2?"running":"success"},
+    }));
+    snapshot.batches = [{
+      id:"group", title:"OPS-142", revision:1, paused:false, parallelism:2,
+      run_ids:[base.id, "worker", "web"], workspace:{key:"OPS-142",status:"publishing",plan},
+    }];
+    await route.fulfill({ response, json: snapshot });
+  });
+  await page.goto("/");
+  const group = page.getByRole("region", { name:"Граф Workspace" });
+  await group.getByText("Общий план и проверки").click();
+  await expect(group.getByText("После api", {exact: true})).toHaveCount(2);
+  await expect(group.getByText(/Показать версию/)).toBeVisible();
+  await expect(group.getByRole("link", {name:/CI running/})).toHaveAttribute("href","https://gitlab.example.org/web/-/merge_requests/12");
+  await page.setViewportSize({width:390,height:844});
+  await expect(group.getByRole("button",{name:/web/})).toBeVisible();
+  expect(await page.evaluate(()=>document.body.scrollWidth)).toBeLessThanOrEqual(390);
+});

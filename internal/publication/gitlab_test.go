@@ -188,3 +188,30 @@ func TestDeliveryRejectsSamePipelineChanges(t *testing.T) {
 		})
 	}
 }
+
+func TestGitLabSkipCIStillRequiresReadiness(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		c, r, _, put := fixtureClient(t, true)
+		r.Profile.GitLab.SkipCI = true
+		r.Profile.GitLab.RequiredJobs = nil
+		orig := c.HTTP.Transport
+		c.HTTP.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Path, "/pipelines") {
+				t.Fatal("queried disabled CI")
+			}
+			return orig.RoundTrip(req)
+		})
+		checked := false
+		c.BeforeReady = func(context.Context, contract.Run) error {
+			checked = true
+			if blocked {
+				return errors.New("blocked")
+			}
+			return nil
+		}
+		ok, err := c.Observe(context.Background(), r, true)
+		if !checked || *put == blocked || ok == blocked || (err != nil) != blocked {
+			t.Fatalf("blocked=%t checked=%t put=%t ok=%t err=%v", blocked, checked, *put, ok, err)
+		}
+	}
+}

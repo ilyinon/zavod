@@ -113,6 +113,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/runs/{id}/graph", s.graph)
 	mux.HandleFunc("GET /api/v1/runs/{id}/history", s.history)
 	mux.HandleFunc("GET /api/v1/events", s.events)
+	mux.HandleFunc("POST /api/v1/workspaces", func(w http.ResponseWriter, r *http.Request) {
+		var input contract.WorkspaceRequest
+		if !decode(w, r, &input) {
+			return
+		}
+		receipt, err := s.Service.CreateWorkspace(r.Context(), input)
+		respond(w, receipt, err)
+	})
+	mux.HandleFunc("GET /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
+		b, runs, err := s.Service.Store.Workspace(r.Context(), r.PathValue("id"))
+		respond(w, map[string]any{"batch": b, "runs": runs}, err)
+	})
 	mux.HandleFunc("GET /api/v1/batches", func(w http.ResponseWriter, r *http.Request) {
 		result, err := s.Service.Store.Snapshot(r.Context())
 		respond(w, result.Batches, err)

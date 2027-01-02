@@ -142,6 +142,7 @@ func evaluate(ctx context.Context, p contract.Profile, filter string, repeat int
 	p.ContextFiles = nil
 	p.DisableMemory = true
 	p.GitLab = nil
+	p.GitHub = nil
 	p.Criteria = nil
 	p.Sources = nil
 	p.Execution.Env = map[string]string{"GOPROXY": "off", "GOWORK": "off", "GOTOOLCHAIN": "local"}

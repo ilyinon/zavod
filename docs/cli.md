@@ -20,7 +20,7 @@ make run LISTEN=127.0.0.1:8788 DATA_DIR="/absolute/reviewloop-data"
 
 `make open` открывает дашборд в браузере. Можно передать тот же `DATA_DIR`. Если контроллер остановлен, команда запускает его в фоне на свободном порту.
 
-Форма нового запуска принимает путь к репозиторию, базовую ветку, текст задачи и JSON профиля. Dashboard показывает граф, план, ревью, решения арбитра, вывод работ, историю и GitLab CI. Доступные управляющие действия определяет контроллер.
+Форма поддерживает [Local, Project и Workspace](project-modes.md). Dashboard показывает граф, план, ревью, решения арбитра, вывод работ, историю и CI. Доступные управляющие действия определяет контроллер.
 
 ## Профиль и задача
 
@@ -78,10 +78,19 @@ make run LISTEN=127.0.0.1:8788 DATA_DIR="/absolute/reviewloop-data"
 
 ## Публикация и пакеты
 
+Для GitHub укажи секцию `github` в [профиле](../examples/profile.github.json). Флаги `--task`, `--github-issue` и `--jira` взаимоисключающие. Для нескольких репозиториев используй [манифест Workspace](project-modes.md#workspace).
+
+```sh
+./bin/reviewloop run start --repo "$REPO" --base main --key GH-42 \
+  --github-issue 42 --profile "$HOME/zavod/profile.github.json" --publish
+./bin/reviewloop workspace start --manifest "$HOME/zavod/workspace.json" --json
+./bin/reviewloop workspace status "$BATCH_ID" --json
+```
+
 Для GitLab добавь секцию `gitlab` по [SPEC-publication.md](../SPEC-publication.md). Публикация разрешается флагом `--publish` при старте или действием после локальной готовности.
 
 > [!IMPORTANT]
-> `publish` разрешает запись в GitLab. Для просмотра состояния после доставки используй `refresh --remote`.
+> `publish` разрешает запись в GitLab или GitHub. Для просмотра состояния после доставки используй `refresh --remote`.
 
 ```sh
 ./bin/reviewloop run publish RUN_ID

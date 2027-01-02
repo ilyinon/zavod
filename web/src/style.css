@@ -1505,3 +1505,15 @@ dialog form > .budget-extension-hint {
 .agent-metrics summary { cursor: pointer; }
 .agent-metrics table { white-space: nowrap; }
 .agent-metrics tbody tr:last-child { font-weight: 650; }
+
+.project-modes, .workspace-flow { display:flex; gap:8px; margin:12px 0; }
+.project-modes button { flex:1; min-width:0; padding:10px 4px; white-space:normal; }
+.project-modes small,.workspace-node small { display:block; margin-top:4px; font-weight:400; }
+.project-modes [aria-pressed=true],.workspace-node [aria-pressed=true] { background:#ece9ff; color:#4931b0; border-color:#7258d6; }
+.workspace-panel { background:white; border:1px solid #dcddec; border-radius:14px; padding:16px; margin-bottom:14px; overflow-wrap:anywhere; }
+.workspace-panel pre { white-space:pre-wrap; }
+.workspace-flow { overflow:auto; align-items:center; }
+.workspace-level { display:grid; gap:8px; flex:1; min-width:155px; }
+.workspace-level + .workspace-level { border-left:2px solid #c8bfed; padding-left:10px; }
+.workspace-node button { display:grid; width:100%; text-align:left; gap:4px; }
+.workspace-node a { font-size:13px; display:block; padding:4px 8px; }
