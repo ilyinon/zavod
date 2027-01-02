@@ -85,6 +85,14 @@ func (s *Service) CreateWorkspace(ctx context.Context, in contract.WorkspaceRequ
 	} else if old != nil {
 		return *old, nil
 	}
+	var selectedModel contract.SavedModel
+	if in.SavedModelID != "" {
+		m, err := s.Store.Model(ctx, in.SavedModelID)
+		if err != nil {
+			return contract.Receipt{}, err
+		}
+		selectedModel = m
+	}
 	if in.Parallelism < 1 || in.Parallelism > 32 || strings.TrimSpace(in.Key) == "" || (in.Task == "") != (in.Sources != nil) {
 		return contract.Receipt{}, contract.Fail("invalid_input", "workspace requires key, parallelism and exactly one of task_text or sources")
 	}
@@ -147,6 +155,11 @@ func (s *Service) CreateWorkspace(ctx context.Context, in contract.WorkspaceRequ
 		var p contract.Profile
 		if err = contract.Decode(data, &p); err != nil {
 			return contract.Receipt{}, err
+		}
+		if in.SavedModelID != "" {
+			if err = selectedModel.Bind(&p); err != nil {
+				return contract.Receipt{}, err
+			}
 		}
 		if p.Sources != nil && contract.Digest(p.Sources) != contract.Digest(in.Sources) {
 			return contract.Receipt{}, fmt.Errorf("%s: configure shared sources in workspace", c.Name)

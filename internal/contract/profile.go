@@ -13,6 +13,7 @@ import (
 )
 
 type Connection struct {
+	ChatGPTOnly    bool   `json:"chatgpt_only,omitempty"`
 	Provider       string `json:"provider"`
 	Binary         string `json:"binary,omitempty"`
 	MaxConcurrency int    `json:"max_concurrency"`

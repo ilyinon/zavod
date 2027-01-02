@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"reviewloop/examples"
 	"reviewloop/internal/contract"
 	"reviewloop/internal/process"
 	"reviewloop/internal/publication"
@@ -194,6 +195,20 @@ func (s *Service) Create(ctx context.Context, input contract.CreateRun) (contrac
 	}
 	if old != nil {
 		return *old, nil
+	}
+	if input.SavedModelID != "" {
+		selected, err := s.Store.Model(ctx, input.SavedModelID)
+		if err != nil {
+			return contract.Receipt{}, err
+		}
+		if contract.Digest(input.Profile) == contract.Digest(contract.Profile{}) {
+			if err = contract.Decode([]byte(examples.GoProfile), &input.Profile); err != nil {
+				return contract.Receipt{}, err
+			}
+		}
+		if err = selected.Bind(&input.Profile); err != nil {
+			return contract.Receipt{}, err
+		}
 	}
 	if input.ImportJira || input.Issue != 0 {
 		if input.Task != "" || len(input.Documents) > 0 || input.ImportJira && input.Issue != 0 {

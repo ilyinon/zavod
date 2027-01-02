@@ -432,20 +432,21 @@ func (r *Run) Actions() {
 }
 
 type CreateRun struct {
-	ImportJira  bool       `json:"import_jira,omitempty"`
-	Issue       int        `json:"github_issue,omitempty"`
-	Bugfix      bool       `json:"bugfix,omitempty"`
-	Documents   []Document `json:"documents,omitempty"`
-	OperationID string     `json:"operation_id"`
-	Key         string     `json:"key"`
-	Repo        string     `json:"repo"`
-	Base        string     `json:"base"`
-	Task        string     `json:"task_text"`
-	TaskSource  string     `json:"task_source_label"`
-	Profile     Profile    `json:"profile"`
-	Branch      string     `json:"branch,omitempty"`
-	Publish     bool       `json:"publish"`
-	ReviewMode  ReviewMode `json:"review_mode,omitempty"`
+	SavedModelID string     `json:"saved_model_id,omitempty"`
+	ImportJira   bool       `json:"import_jira,omitempty"`
+	Issue        int        `json:"github_issue,omitempty"`
+	Bugfix       bool       `json:"bugfix,omitempty"`
+	Documents    []Document `json:"documents,omitempty"`
+	OperationID  string     `json:"operation_id"`
+	Key          string     `json:"key"`
+	Repo         string     `json:"repo"`
+	Base         string     `json:"base"`
+	Task         string     `json:"task_text"`
+	TaskSource   string     `json:"task_source_label"`
+	Profile      Profile    `json:"profile"`
+	Branch       string     `json:"branch,omitempty"`
+	Publish      bool       `json:"publish"`
+	ReviewMode   ReviewMode `json:"review_mode,omitempty"`
 }
 type BudgetExtension struct {
 	Budget string `json:"budget"`

@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 const shapes = {
+  settings: <><path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></>,
   loop: <><path d="M19 7a7.5 7.5 0 0 0-12.3-1.3L4 8.5m0 0h4.5M4 8.5V4"/><path d="M5 17a7.5 7.5 0 0 0 12.3 1.3l2.7-2.8m0 0h-4.5m4.5 0V20"/></>,
   plus: <path d="M12 5v14M5 12h14"/>,
   search: <><circle cx="10.8" cy="10.8" r="5.8"/><path d="m15 15 4 4"/></>,

@@ -3,14 +3,15 @@ package contract
 // WorkspaceRequest is a trusted, local execution manifest. The issue can
 // select configured components, never provide a command, path or credential.
 type WorkspaceRequest struct {
-	OperationID string          `json:"operation_id"`
-	Key         string          `json:"key"`
-	Task        string          `json:"task_text,omitempty"`
-	Sources     *Sources        `json:"sources,omitempty"`
-	Publish     bool            `json:"publish"`
-	Parallelism int             `json:"parallelism"`
-	Components  []Component     `json:"components"`
-	Checks      WorkspaceChecks `json:"checks"`
+	SavedModelID string          `json:"saved_model_id,omitempty"`
+	OperationID  string          `json:"operation_id"`
+	Key          string          `json:"key"`
+	Task         string          `json:"task_text,omitempty"`
+	Sources      *Sources        `json:"sources,omitempty"`
+	Publish      bool            `json:"publish"`
+	Parallelism  int             `json:"parallelism"`
+	Components   []Component     `json:"components"`
+	Checks       WorkspaceChecks `json:"checks"`
 }
 type Component struct {
 	Name           string   `json:"name"`

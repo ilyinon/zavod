@@ -51,6 +51,8 @@ func OpenWithFaults(dir string, hook fault.Hook) (*Store, error) {
 		return nil, fmt.Errorf("неподдерживаемая версия схемы %d: %v", version, err)
 	}
 	err = s.exec(context.Background(), "db.schema", `
+CREATE TABLE IF NOT EXISTS saved_models(id TEXT PRIMARY KEY, data BLOB NOT NULL, active INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_model ON saved_models(active) WHERE active=1;
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS delivery_scans(run_id TEXT PRIMARY KEY REFERENCES runs(id),revision INTEGER NOT NULL,failures INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS runs_status ON runs(json_extract(CAST(data AS TEXT), '$.status'));
