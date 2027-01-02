@@ -143,15 +143,35 @@ func disposition(r *contract.Run, f contract.Finding, d contract.Decision, proof
 func (e *Engine) revertedFixes(ctx context.Context, r contract.Run) ([]string, error) {
 	var ids []string
 	dir := filepath.Join(e.Store.RunDir(r.ID), "work")
+	// A batch of findings often shares the same bad and repaired commits.
+	cache := map[[2]string]map[string]bool{}
+	changes := func(from, to string) (map[string]bool, error) {
+		key := [2]string{from, to}
+		if paths := cache[key]; paths != nil {
+			return paths, nil
+		}
+		paths, err := changedFiles(ctx, dir, from, to)
+		if err == nil {
+			cache[key] = paths
+		}
+		return paths, err
+	}
 	for id, v := range r.Ledger {
 		if v.Stage != "code_review" || v.LastTarget == r.CandidateSHA || !(v.Status == "verified_fixed" || v.Pending() && v.Decision.Verdict == "disproved") {
 			continue
 		}
 		original := v.FirstTarget
+		location := ""
+		if n := strings.LastIndexByte(v.Finding.Location, ':'); n > 0 {
+			path := v.Finding.Location[:n]
+			if strings.HasPrefix(path, "head/") || strings.HasPrefix(path, "base/") {
+				location = path[5:]
+			}
+		}
 		if v.Finding.Reviewer == "mr_feedback" {
 			for _, note := range r.Notes {
 				if noteID(note) == id {
-					original = note.SHA
+					original, location = note.SHA, note.Path
 					break
 				}
 			}
@@ -159,38 +179,68 @@ func (e *Engine) revertedFixes(ctx context.Context, r contract.Run) ([]string, e
 		if original == "" || original == v.LastTarget {
 			continue
 		}
-		// Prefer the files cited as proof when they actually changed. A
-		// diff-only disposition still has the whole Git tree as evidence.
-		var paths []string
-		for _, ref := range v.Decision.Refs {
-			if path, ok := strings.CutPrefix(ref.Path, "head/"); ok && filepath.IsLocal(path) {
-				paths = append(paths, ":(literal)"+path)
-			}
-		}
-		differs := func(sha string) (bool, error) {
-			args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", original, sha, "--"}
-			out, err := workspace.Git(ctx, dir, append(args, paths...)...)
-			return out != "", err
-		}
-		if len(paths) > 0 {
-			changed, err := differs(v.LastTarget)
-			if err != nil {
-				return nil, err
-			}
-			if !changed {
-				paths = nil
-			}
-		}
-		changed, err := differs(r.CandidateSHA)
+		// Compare the original defect with the verified fix and with
+		// today's candidate. Unrelated edits must not mask a reversion.
+		fixed, err := changes(original, v.LastTarget)
 		if err != nil {
 			return nil, err
 		}
-		if !changed {
+		current, err := changes(original, r.CandidateSHA)
+		if err != nil {
+			return nil, err
+		}
+		if fixReverted(location, v.Decision.Refs, fixed, current) {
 			ids = append(ids, id)
 		}
 	}
 	slices.Sort(ids)
 	return ids, nil
+}
+
+// --no-renames gives exactly one status/path pair per entry. NUL
+// delimiters preserve tabs, whitespace and non-ASCII file names.
+func changedFiles(ctx context.Context, dir, from, to string) (map[string]bool, error) {
+	out, err := workspace.Git(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-status", "-z", from, to, "--")
+	if err != nil {
+		return nil, err
+	}
+	paths := map[string]bool{}
+	for out != "" {
+		_, rest, ok := strings.Cut(out, "\x00")
+		path, next, end := strings.Cut(rest, "\x00")
+		if !ok || !end || path == "" {
+			return nil, contract.Fail("evidence_stale", "Incomplete Git change list")
+		}
+		paths[path] = true
+		out = next
+	}
+	return paths, nil
+}
+
+func fixReverted(location string, refs []contract.Ref, fixed, current map[string]bool) bool {
+	if fixed[location] {
+		return !current[location]
+	}
+	cited := false
+	for _, ref := range refs {
+		path, ok := strings.CutPrefix(ref.Path, "head/")
+		if ok && fixed[path] {
+			cited = true
+			if current[path] {
+				return false
+			}
+		}
+	}
+	if cited {
+		return true
+	}
+	// A diff-only decision may refer to a fix in a different file.
+	for path := range fixed {
+		if current[path] {
+			return false
+		}
+	}
+	return len(fixed) > 0 || len(current) == 0
 }
 
 // Keep the previous evidence until a new disposition is committed. Only

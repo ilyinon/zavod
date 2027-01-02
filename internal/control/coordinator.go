@@ -349,6 +349,31 @@ func (s *Service) reconcilePeers(ctx context.Context, b contract.Batch, runs []c
 	return pending, errors.Join(failures...)
 }
 
+// If a repair target merged during cancellation, finalize the cancellation
+// receipt but retain its requests and prevent a resume against that target.
+func (s *Service) finishMergedCancellation(ctx context.Context, b contract.Batch, r contract.Run) error {
+	fresh, peers, err := s.Store.Workspace(ctx, b.ID)
+	if err != nil {
+		return err
+	}
+	if fresh.Workspace.Status != "cancelled" || fresh.Revision != b.Revision {
+		return contract.Fail("revision_conflict", "workspace changed during cancellation")
+	}
+	for i, peer := range peers {
+		if peer.ID != r.ID || peer.Revision != r.Revision {
+			continue
+		}
+		if fresh.Workspace.RecoveryBlocks == nil {
+			fresh.Workspace.RecoveryBlocks = map[string]string{}
+		}
+		fresh.Workspace.RecoveryBlocks[r.Member.Name] = "merged_target"
+		fresh.Workspace.Message = r.Member.Name + " — MR уже слит. Перенесите замечание в новую задачу."
+		peers[i].Publication.ReadyPending = false
+		return s.Store.SaveWorkspace(ctx, fresh, peers)
+	}
+	return contract.Fail("revision_conflict", "workspace member changed during cancellation")
+}
+
 func (s *Service) reconcilePeer(ctx context.Context, b contract.Batch, r contract.Run) error {
 	// A cancellation may win the race with the first merge readback.
 	// Classify the suspended peer without resuming any work.
@@ -363,6 +388,9 @@ func (s *Service) reconcilePeer(ctx context.Context, b contract.Batch, r contrac
 		}
 		if mr.State == "merged" {
 			if r.Status != "workspace_local" && !(suspended && r.Member.Suspended.Status == "workspace_local") {
+				if suspended {
+					return s.finishMergedCancellation(ctx, b, r)
+				}
 				return contract.Fail("merged_target", "MR merged with pending feedback")
 			}
 			return s.Store.Update(ctx, r.ID, func(cur *contract.Run) error {

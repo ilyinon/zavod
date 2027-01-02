@@ -38,7 +38,7 @@ func render(v any) string {
 
 // ADF stores empty paragraphs and formatting as JSON objects. Only the
 // visible text of an acceptance document can describe a requirement.
-func acceptanceText(v any) string {
+func acceptanceText(v any, links *strings.Builder) string {
 	doc, ok := v.(map[string]any)
 	if !ok || doc["type"] != "doc" {
 		return render(v)
@@ -50,6 +50,18 @@ func acceptanceText(v any) string {
 		if kind == "text" {
 			text, _ := n["text"].(string)
 			b.WriteString(text)
+			// Preserve ADF link targets for origin-checked discovery while
+			// keeping the visible acceptance criterion unchanged.
+			marks, _ := n["marks"].([]any)
+			for _, raw := range marks {
+				mark, _ := raw.(map[string]any)
+				if mark["type"] == "link" {
+					attrs, _ := mark["attrs"].(map[string]any)
+					if href, ok := attrs["href"].(string); ok {
+						links.WriteString("\n" + href)
+					}
+				}
+			}
 		}
 		children, _ := n["content"].([]any)
 		for _, child := range children {
@@ -141,9 +153,10 @@ func loadContext(ctx context.Context, s contract.Sources, transport http.RoundTr
 			text += "\n" + name + " " + value
 		}
 	}
+	var acceptanceLinks strings.Builder
 	acceptance := map[string]string{}
 	for _, field := range s.AcceptanceFields {
-		value := process.Redact(acceptanceText(x.Fields[field]), []string{os.Getenv(s.Jira.TokenEnv)})
+		value := process.Redact(acceptanceText(x.Fields[field], &acceptanceLinks), []string{os.Getenv(s.Jira.TokenEnv)})
 		if value == "" {
 			return nil, fmt.Errorf("missing required Jira field %s", field)
 		}
@@ -203,7 +216,7 @@ func loadContext(ctx context.Context, s contract.Sources, transport http.RoundTr
 		if limit == 0 {
 			limit = max(10, len(ids))
 		}
-		ids, err = wiki.discover(ctx, text, ids, limit)
+		ids, err = wiki.discover(ctx, text+acceptanceLinks.String(), ids, limit)
 		if err != nil {
 			return nil, err
 		}

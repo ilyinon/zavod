@@ -143,11 +143,11 @@ func TestWorkspaceRejectsContractMismatch(t *testing.T) {
 
 // Two independent Git HTTP remotes, each with its own pipeline.
 type workspaceRemote struct {
-	drift, duringCI, afterReady, shortPage, regress atomic.Bool
-	readyWrites, secondPage                         atomic.Int32
-	deny, draft, denyDraft, merged, closed, comment atomic.Bool
-	restores, writesAfterMerge, pushes              atomic.Int32
-	trustedAt                                       atomic.Pointer[time.Time]
+	drift, duringCI, afterReady, shortPage, linkPage, regress atomic.Bool
+	readyWrites, secondPage                                   atomic.Int32
+	deny, draft, denyDraft, merged, closed, comment           atomic.Bool
+	restores, writesAfterMerge, pushes                        atomic.Int32
+	trustedAt                                                 atomic.Pointer[time.Time]
 }
 
 func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) string {
@@ -312,14 +312,22 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 			_ = enc.Encode(pipeline)
 		case path == "/projects/42/pipelines/1/jobs":
 			if state.shortPage.Load() {
-				w.Header().Set("X-Total", "2")
-				w.Header().Set("X-Per-Page", "1")
+				if state.linkPage.Load() {
+					w.Header().Set("X-Total-Pages", "2")
+				} else {
+					w.Header().Set("X-Total", "2")
+					w.Header().Set("X-Per-Page", "1")
+				}
 				if r.URL.Query().Get("page") == "2" {
 					state.secondPage.Add(1)
 					fmt.Fprint(w, `[{"id":2,"name":"unit","status":"success","pipeline":{"id":1}}]`)
 					return
 				}
-				w.Header().Set("X-Next-Page", "2")
+				if state.linkPage.Load() {
+					w.Header().Set("Link", "<"+origin+r.URL.Path+"?page=2>; rel=\"next\"")
+				} else {
+					w.Header().Set("X-Next-Page", "2")
+				}
 			}
 			fmt.Fprint(w, `[{"id":1,"name":"unit","status":"success","pipeline":{"id":1}}]`)
 		case path == "/projects/42/pipelines/1/bridges":

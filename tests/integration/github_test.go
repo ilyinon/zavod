@@ -114,6 +114,11 @@ func TestGitHubCycle(t *testing.T) {
 					value = map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 3, "run_id": 23, "name": "unit", "head_sha": head, "status": "completed", "conclusion": "success"}}}
 				case "/graphql":
 					data, _ := io.ReadAll(q.Body)
+					if strings.Contains(string(data), "convertPullRequestToDraft") {
+						draft = true
+						value = map[string]any{"data": map[string]any{"convertPullRequestToDraft": map[string]any{"pullRequest": map[string]any{"id": "PR7", "isDraft": true}}}}
+						break
+					}
 					if !strings.Contains(string(data), "markPullRequestReadyForReview") {
 						t.Errorf("unexpected transition %s", data)
 					}
@@ -152,6 +157,10 @@ func TestGitHubCycle(t *testing.T) {
 			notes, err := svc.Engine.Publication.Feedback(ctx, r)
 			if err != nil || len(notes) != 1 || notes[0].ID != 9 {
 				t.Fatal(notes, err)
+			}
+			groupAction(t, ctx, svc, r, "feedback")
+			if !draft {
+				t.Fatal("GitHub PR remained Ready after repair request")
 			}
 		})
 	}

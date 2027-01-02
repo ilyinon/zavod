@@ -83,6 +83,7 @@ func testRepublish(t *testing.T, tc string) {
 	created := 0
 	missingJob := false
 	repairing := false
+	repairListRead := false
 	feedbackAvailable := false
 	exposed := false
 	changed := false
@@ -142,6 +143,13 @@ func testRepublish(t *testing.T, tc string) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"commit": map[string]string{"id": sha}})
 		case path == "/projects/42/merge_requests" && r.Method == "GET":
 			if repairing && mr != nil && mr.State == "opened" {
+				// Change the MR after the initial Draft readback, when the
+				// controller lists it again immediately before republishing.
+				repairListRead = true
+				if tc == "draft_rejected" {
+					mr.Draft = false
+					mr.Title = "Ready again"
+				}
 				// A reviewer updates a request while the previous repair is running.
 				if lateCase && lateHead == "" {
 					lateHead = mr.SHA
@@ -188,7 +196,7 @@ func testRepublish(t *testing.T, tc string) {
 				Title string `json:"title"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&input)
-			if repairing && tc == "draft_rejected" {
+			if repairListRead && tc == "draft_rejected" {
 				_ = json.NewEncoder(w).Encode(mr)
 				return
 			}
@@ -208,7 +216,7 @@ func testRepublish(t *testing.T, tc string) {
 			}
 			_ = json.NewEncoder(w).Encode(mr)
 		case path == "/projects/42/merge_requests/11":
-			if repairing && tc == "stale_list" {
+			if repairListRead && tc == "stale_list" {
 				mr.State = "closed"
 			}
 			if repairing && (tc == "open" || tc == "partial_response") {

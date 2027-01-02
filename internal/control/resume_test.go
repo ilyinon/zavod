@@ -93,7 +93,7 @@ func TestRefreshPreservesFeedbackCutoff(t *testing.T) {
 	defer db.Close()
 	svc := New(ctx, db)
 	defer svc.Shutdown()
-	base := &readbackTransport{}
+	base := &readbackTransport{allowDraft: true}
 	svc.Engine.Publication.HTTP.Transport = jiraTransport(func(q *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(q.URL.Path, "/discussions") {
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`[{"id":"a","notes":[{"id":41,"author":{"id":12},"body":"Fix missing guard","created_at":"2025-01-02T00:00:00Z"}]}]`))}, nil

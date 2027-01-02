@@ -25,8 +25,7 @@ func enqueueJira(ctx context.Context, tx *sql.Tx, r contract.Run) error {
 	add := func(kind, ref string) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO jira_outbox(run_id,kind,ref) VALUES(?,?,?) ON CONFLICT(run_id,kind,ref)
  DO UPDATE SET state='pending',detail='',next_at=0
- WHERE state='skipped' AND (detail='superseded'
- OR (kind IN ('review','done') AND detail='closed without merge'))`, r.ID, kind, ref)
+ WHERE state='skipped' AND detail='superseded'`, r.ID, kind, ref)
 		return err
 	}
 	// A cancelled run may resume past implementation. Revive an existing
@@ -52,7 +51,18 @@ func enqueueJira(ctx context.Context, tx *sql.Tx, r contract.Run) error {
 	if err := add("link", strconv.Itoa(p.MRIID)); err != nil {
 		return err
 	}
-	if (r.Member == nil || r.Member.Lead) && r.Status == "delivered" && p.Ready && p.CandidateSHA == r.CandidateSHA && r.Gates["publication"].SHA == r.CandidateSHA {
+	if (r.Member == nil || r.Member.Lead) && r.Status == "delivered" && p.CandidateSHA == r.CandidateSHA && r.Gates["publication"].SHA == r.CandidateSHA {
+		// Wake existing closed-MR observations, including rows skipped by
+		// earlier controllers. A merged MR cannot pass an open-MR refresh.
+		// The writer independently verifies identity and SHA before posting.
+		if _, err := tx.ExecContext(ctx, `UPDATE jira_outbox SET state='pending',detail='',next_at=0
+            WHERE run_id=? AND kind IN ('review','done') AND ref=? AND state IN ('skipped','pending')
+            AND detail='closed without merge'`, r.ID, r.CandidateSHA); err != nil {
+			return err
+		}
+		if !p.Ready {
+			return nil
+		}
 		if err := add("review", r.CandidateSHA); err != nil {
 			return err
 		}

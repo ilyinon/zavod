@@ -248,7 +248,7 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 			return contract.Receipt{}, err
 		}
 		if old != nil {
-			return *old, nil
+			return s.finishFeedback(ctx, *old, digest)
 		}
 		r, err := s.Store.Get(ctx, id)
 		if err != nil {
@@ -300,6 +300,12 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 			r.Stop = nil
 		case "feedback":
 			publication.ApplyFeedback(r, notes)
+			if r.Member == nil && r.Status == "queued" {
+				// Save the request and the Draft intent together. A stopped
+				// or restarted worker must not leave the old head Ready.
+				r.FeedbackOperation = a.OperationID
+				r.Publication.ReadyPending = true
+			}
 		case "set_review_mode":
 			if !a.Params.ReviewMode.Valid() {
 				return contract.Fail("invalid_input", "review_mode должен быть strict или standard")
@@ -445,6 +451,9 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 	})
 	// answer is only available on stopped runs. Execute settles any old
 	// processes before starting queued work, including after resume.
+	if a.Action == "feedback" && err == nil {
+		return s.finishFeedback(ctx, result, digest)
+	}
 	if a.Action != "cancel" {
 		return result, err
 	}
@@ -643,6 +652,32 @@ func (s *Service) retryDrafts() {
 	}
 }
 
+// Only retry the original intent. A replay must not affect a later delivery.
+func (s *Service) finishFeedback(ctx context.Context, receipt contract.Receipt, digest string) (contract.Receipt, error) {
+	if receipt.Run == nil || receipt.Run.FeedbackOperation == "" {
+		return receipt, nil
+	}
+	s.draftMu.Lock()
+	defer s.draftMu.Unlock()
+	cur, err := s.Store.Get(ctx, receipt.RunID)
+	if err != nil {
+		return receipt, err
+	}
+	if cur.FeedbackOperation == receipt.OperationID && cur.Status == "queued" {
+		if err = s.Engine.Publication.ReconcileDraft(ctx, cur.ID); err != nil {
+			return receipt, err
+		}
+	}
+	saved, err := s.Store.Receipt(ctx, receipt.OperationID, digest)
+	if err != nil {
+		return receipt, err
+	}
+	if saved == nil {
+		return receipt, contract.Fail("outcome_unknown", "Missing feedback receipt")
+	}
+	return *saved, nil
+}
+
 func (s *Service) reconcileStoppedDraft(ctx context.Context, cur contract.Run) error {
 	if cur.Member == nil {
 		return s.Engine.Publication.ReconcileDraft(ctx, cur.ID)
@@ -662,7 +697,7 @@ func (s *Service) reconcileDrafts(startup bool) {
 	// Never roll back an active CI poll. At runtime only revisit stopped
 	// runs. A queued poll may have survived a restart.
 	rows, err := s.Store.DB.QueryContext(s.ctx, `SELECT id FROM runs WHERE
- json_extract(CAST(data AS TEXT),'$.status') IN ('cancelled','interrupted','attention_required', CASE WHEN ? THEN 'queued' END)
+ json_extract(CAST(data AS TEXT),'$.status') IN ('cancelled','interrupted','attention_required', CASE WHEN ? OR json_extract(CAST(data AS TEXT),'$.feedback_operation') IS NOT NULL THEN 'queued' END)
  AND json_extract(CAST(data AS TEXT),'$.publication.ready_pending')=1`, startup)
 	if err != nil {
 		log.Printf("pending Draft lookup: %v", err)
@@ -693,7 +728,7 @@ func (s *Service) reconcileDrafts(startup bool) {
 			cur, readErr := s.Store.Get(s.ctx, id)
 			if readErr != nil {
 				log.Printf("Draft recovery for %s failed: %v", id, readErr)
-			} else if startup || cur.Status == "cancelled" || cur.Status == "interrupted" || cur.Status == "attention_required" {
+			} else if startup || cur.FeedbackOperation != "" || cur.Status == "cancelled" || cur.Status == "interrupted" || cur.Status == "attention_required" {
 				err = s.reconcileStoppedDraft(s.ctx, cur)
 				if err != nil {
 					log.Printf("Draft recovery for %s failed: %v", id, err)
@@ -800,7 +835,7 @@ func (s *Service) schedule() {
 				continue
 			}
 		}
-		if r.NextPoll > time.Now().UnixMilli() || item.Paused {
+		if r.FeedbackOperation != "" || r.NextPoll > time.Now().UnixMilli() || item.Paused {
 			continue
 		}
 		conflict := false

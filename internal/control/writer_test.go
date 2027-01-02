@@ -23,6 +23,11 @@ func TestJiraOutbox(t *testing.T) {
 	testJiraOutbox(t, "", false)
 }
 func TestJiraReopenedSameHead(t *testing.T) { testJiraOutbox(t, "reopened", false) }
+func TestJiraMergedBeforeRefresh(t *testing.T) {
+	for _, mode := range []string{"merged_before_refresh", "legacy_skipped"} {
+		t.Run(mode, func(t *testing.T) { testJiraOutbox(t, mode, false) })
+	}
+}
 func TestJiraWriteFaults(t *testing.T) {
 	testJiraOutbox(t, "", true)
 }
@@ -250,6 +255,35 @@ func testJiraOutbox(t *testing.T, requeue string, inject bool) {
 	work("done")
 	if len(links) != 1 || status != 3 || posts != 4 {
 		t.Fatal(status, links, posts)
+	}
+	if requeue == "merged_before_refresh" || requeue == "legacy_skipped" {
+		state = "closed"
+		doWork(t, "done")
+		if requeue == "legacy_skipped" {
+			if _, err = db.DB.Exec("UPDATE jira_outbox SET state='skipped' WHERE kind='done' AND detail='closed without merge'"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		state = "merged"
+		rr, err := db.Get(ctx, r.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = svc.Action(ctx, r.ID, contract.Action{OperationID: contract.ID(), Action: "refresh_remote", ExpectedRevision: rr.Revision}); err != nil {
+			t.Fatal(err)
+		}
+		svc.Engine.Execute(ctx, r.ID)
+		current, err := db.Get(ctx, r.ID)
+		if err != nil || current.Status != "delivered" || current.Publication.Ready {
+			t.Fatal("unexpected merged readback", current.Status, err)
+		}
+		work("done")
+		work("done")
+		rows, err := db.JiraStatus(ctx, r.ID)
+		if err != nil || status != 4 || posts != 5 || rows[4].State != "confirmed" {
+			t.Fatal("missing or duplicate Done", rows, err)
+		}
+		return
 	}
 	if requeue == "reopened" {
 		state = "closed"
