@@ -2,17 +2,22 @@ package control
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"reviewloop/internal/contract"
 )
 
-// A single writer serializes promotions. Worker slots remain available
-// while dependencies, other pipelines or an operator are outstanding.
+// One coordinator per workspace. A separate bounded pool leaves member
+// workers free and lets independent groups advance during a slow check.
 func (s *Service) workspaceLoop() {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	slots := make(chan struct{}, max(2, s.MaxRuns))
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
@@ -26,9 +31,35 @@ func (s *Service) workspaceLoop() {
 				continue
 			}
 			for _, id := range ids {
-				if err = s.coordinate(s.ctx, id); err != nil && s.ctx.Err() == nil {
-					log.Printf("workspace %s: %v", id, err)
+				s.mu.Lock()
+				_, busy := s.joint[id]
+				s.mu.Unlock()
+				if busy {
+					continue
 				}
+				select {
+				case slots <- struct{}{}:
+				case <-s.ctx.Done():
+					return
+				}
+				ctx, cancel := context.WithCancel(s.ctx)
+				task := active{cancel: cancel, done: make(chan struct{})}
+				s.mu.Lock()
+				s.joint[id] = task
+				s.mu.Unlock()
+				wg.Go(func() {
+					defer func() {
+						cancel()
+						s.mu.Lock()
+						delete(s.joint, id)
+						close(task.done)
+						s.mu.Unlock()
+						<-slots
+					}()
+					if err := s.coordinate(ctx, id); err != nil && ctx.Err() == nil {
+						log.Printf("workspace %s: %v", id, err)
+					}
+				})
 			}
 		}
 	}
@@ -40,18 +71,12 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 		return err
 	}
 	w := b.Workspace
-	// A crash or incomplete compensation must be reconciled even when paused.
-	pending := false
-	for _, r := range runs {
-		if r.Publication != nil && r.Publication.ReadyPending {
-			pending = true
-			if err = s.Engine.Publication.ReconcileDraft(ctx, r.ID); err != nil {
-				return err
-			}
-		}
-	}
-	if pending {
+	if w.Status == "cancelled" || w.Status == "delivered" || w.Status == "verified_local" {
 		return nil
+	}
+	// Recover outstanding intents even while paused.
+	if pending, err := s.reconcilePeers(ctx, b, runs); pending {
+		return err
 	}
 	if b.Paused {
 		return nil
@@ -59,7 +84,7 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 	if w.Status == "reopening" || w.Status == "releasing" {
 		w.Status = "building"
 		for i, r := range runs {
-			if r.Status == "workspace_ci" {
+			if r.Status == "workspace_ci" && !r.Member.Merged {
 				runs[i].Status = "queued"
 				runs[i].Phase = "await_ci"
 			}
@@ -150,6 +175,9 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 	defer cancel()
 	if err = s.Engine.CheckWorkspace(poll, b, runs); err != nil {
 		for i := range runs {
+			if runs[i].Member.Merged {
+				continue
+			}
 			runs[i].Status = "queued"
 			runs[i].Phase = "await_ci"
 		}
@@ -172,25 +200,64 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 	if fresh.Workspace.Status == "delivered" {
 		return nil
 	}
-	for _, r := range peers {
-		if cleanup := s.Engine.Publication.ReconcileDraft(ctx, r.ID); cleanup != nil {
-			return cleanup
-		}
-	}
+	_, cleanup := s.reconcilePeers(ctx, fresh, peers)
 	fresh, peers, readErr = s.Store.Workspace(ctx, b.ID)
 	if readErr != nil {
 		return readErr
 	}
+	if fresh.Workspace.Status == "cancelled" {
+		return cleanup
+	}
 	fresh.Workspace.Status = "attention_required"
 	fresh.Paused = true
-	fresh.Workspace.Message = err.Error()
+	fresh.Workspace.Message = errors.Join(err, cleanup).Error()
 	for i, r := range peers {
-		if r.Status == "workspace_ci" {
+		if r.Status == "workspace_ci" && !r.Member.Merged {
 			peers[i].Status = "queued"
 			peers[i].Phase = "await_ci"
 		}
 	}
 	return s.Store.SaveWorkspace(ctx, fresh, peers)
+}
+
+// Each pending intent is durable. Failure on one forge must not prevent
+// compensation on another. Only a previously delivered peer may be frozen.
+func (s *Service) reconcilePeers(ctx context.Context, b contract.Batch, runs []contract.Run) (bool, error) {
+	pending := false
+	var failures []error
+	for _, r := range runs {
+		if r.Publication == nil || !r.Publication.ReadyPending {
+			continue
+		}
+		pending = true
+		if err := s.reconcilePeer(ctx, b, r); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", r.Member.Name, err))
+		}
+	}
+	return pending, errors.Join(failures...)
+}
+
+func (s *Service) reconcilePeer(ctx context.Context, b contract.Batch, r contract.Run) error {
+	if b.Workspace.Status == "reopening" && r.Status == "workspace_local" {
+		mr, err := s.Engine.Publication.CheckMerge(ctx, r)
+		if err != nil {
+			return err
+		}
+		if mr.State == "merged" {
+			return s.Store.Update(ctx, r.ID, func(cur *contract.Run) error {
+				if cur.Revision != r.Revision || cur.Publication.DeliveredAt == "" {
+					return contract.Fail("evidence_stale", "previous delivery changed")
+				}
+				cur.Member.Merged = true
+				cur.Status = "workspace_ci"
+				cur.Phase = "verify_delivery"
+				cur.Publication.ReadyPending = false
+				cur.Publication.Ready = true
+				return nil
+			})
+		}
+	}
+	return s.Engine.Publication.ReconcileDraft(ctx, r.ID)
 }
 
 func (s *Service) release(ctx context.Context, b contract.Batch, runs []contract.Run) error {
@@ -210,6 +277,9 @@ func (s *Service) release(ctx context.Context, b contract.Batch, runs []contract
 		return peers, nil
 	}
 	for i, r := range runs {
+		if r.Member.Merged {
+			continue
+		}
 		for first := true; ; first = false {
 			peers, err := read()
 			if err != nil {
@@ -243,7 +313,7 @@ func (s *Service) release(ctx context.Context, b contract.Batch, runs []contract
 		return err
 	}
 	for _, r := range peers {
-		if !r.Publication.ReadyPending || !r.Publication.Ready {
+		if (!r.Member.Merged && !r.Publication.ReadyPending) || !r.Publication.Ready {
 			return fmt.Errorf("incomplete release")
 		}
 	}

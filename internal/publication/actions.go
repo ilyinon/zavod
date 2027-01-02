@@ -21,6 +21,10 @@ type workflow struct {
 		FullName string `json:"full_name"`
 	} `json:"head_repository"`
 	Event, Status, Conclusion string
+	PullRequests              []struct {
+		Number     int
+		Head, Base ghRef
+	} `json:"pull_requests"`
 }
 type actionJob struct {
 	ID                       int
@@ -46,6 +50,26 @@ func actionStatus(status, result string) string {
 	}
 }
 
+// A commit can back multiple PRs against different targets. A PR
+// workflow is eligible only with an explicit matching comparison.
+func (w workflow) matches(r contract.Run, p *contract.Publication, g *contract.GitLab) bool {
+	if w.Branch != r.Branch || w.SHA != r.CandidateSHA || !strings.EqualFold(w.Repo.FullName, g.GitHub.Repository) {
+		return false
+	}
+	if w.Event == "push" {
+		return true
+	}
+	if w.Event != "pull_request" || p.MRIID < 1 || p.TargetSHA == "" {
+		return false
+	}
+	for _, pr := range w.PullRequests {
+		if pr.Number == p.MRIID && pr.Head.SHA == r.CandidateSHA && pr.Head.Ref == r.Branch && pr.Base.Ref == g.TargetBranch && pr.Base.SHA == p.TargetSHA {
+			return true
+		}
+	}
+	return false
+}
+
 // Bind required jobs to the newest runs for this head and repository. An
 // ambiguous job name across workflows must never turn into a green check.
 func (c *Client) actions(ctx context.Context, r contract.Run, p *contract.Publication) error {
@@ -68,7 +92,7 @@ func (c *Client) actions(ctx context.Context, r contract.Run, p *contract.Public
 			return contract.Fail("ci_ambiguous", "too many workflow runs")
 		}
 		for _, v := range list.Runs {
-			if v.Branch != r.Branch || v.SHA != r.CandidateSHA || !strings.EqualFold(v.Repo.FullName, g.GitHub.Repository) || v.Event != "push" && v.Event != "pull_request" {
+			if !v.matches(r, p, g) {
 				continue
 			}
 			if v.Workflow < 1 || v.ID < 1 {

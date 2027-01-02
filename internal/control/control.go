@@ -36,6 +36,7 @@ type Service struct {
 	draftMu sync.Mutex
 	mu      sync.Mutex
 	active  map[string]active
+	joint   map[string]active
 	ctx     context.Context
 	cancel  context.CancelFunc
 	MaxRuns int
@@ -45,7 +46,7 @@ type Service struct {
 
 func New(ctx context.Context, s *store.Store) *Service {
 	ctx, cancel := context.WithCancel(ctx)
-	return &Service{Store: s, Engine: runengine.New(s), active: map[string]active{}, ctx: ctx, cancel: cancel, MaxRuns: 2}
+	return &Service{Store: s, Engine: runengine.New(s), active: map[string]active{}, joint: map[string]active{}, ctx: ctx, cancel: cancel, MaxRuns: 2}
 }
 func (s *Service) Prepare(ctx context.Context, input contract.CreateRun) (contract.Run, []contract.Artifact, error) {
 	var r contract.Run
@@ -451,14 +452,33 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 			result, err = *saved, nil
 		}
 	}
+	var stopping []active
+	if applied && err == nil {
+		if ok {
+			stopping = append(stopping, current)
+		}
+		if result.Run != nil && result.Run.Member != nil {
+			batch := result.Run.BatchID
+			if coordinator, running := s.joint[batch]; running {
+				stopping = append(stopping, coordinator)
+			}
+			for other, worker := range s.active {
+				if other != id && worker.run.BatchID == batch {
+					stopping = append(stopping, worker)
+				}
+			}
+		}
+		for _, worker := range stopping {
+			worker.cancel()
+		}
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return result, err
 	}
-	if applied && ok {
-		current.cancel()
+	for _, worker := range stopping {
 		select {
-		case <-current.done:
+		case <-worker.done:
 		case <-ctx.Done():
 			return result, ctx.Err()
 		}

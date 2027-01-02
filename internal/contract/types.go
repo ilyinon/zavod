@@ -349,7 +349,19 @@ type Run struct {
 func (r *Run) Actions() {
 	r.AllowedActions = []string{}
 	if r.Member != nil {
+		if r.Member.Merged {
+			return
+		}
+		if r.Status == "cancelled" && r.Member.Suspended != nil {
+			if r.Publication == nil || !r.Publication.ReadyPending {
+				r.AllowedActions = []string{"resume"}
+			}
+			return
+		}
 		switch r.Status {
+		case "workspace_blocked":
+			r.AllowedActions = []string{"cancel"}
+			return
 		case "workspace_local", "workspace_ci":
 			if r.Publication == nil || !r.Publication.ReadyPending {
 				r.AllowedActions = []string{"answer", "cancel", "revalidate"}

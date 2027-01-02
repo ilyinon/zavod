@@ -53,6 +53,8 @@ const actionLabels: Record<string, string> = {
   accept: "Подтвердить критерий",
 };
 function actionName(run: Run, action: string) {
+  if (run.member && action === "cancel") return "Остановить весь Workspace";
+  if (run.member && action === "resume" && run.status === "cancelled") return "Продолжить Workspace";
   if(run.profile.github && action==="feedback") return "Обработать замечания PR";
   if(run.profile.github && action==="refresh_remote") return "Обновить GitHub";
   return actionLabels[action] ?? action;
@@ -190,7 +192,7 @@ function RunOverview({ run, onAction, onNode }: {
             <a href={run.publication.mr_url} target="_blank" rel="noreferrer">{run.profile.github ? "PR #" : "MR !"}{run.publication.mr_iid} ↗</a>
           )}
           {run.allowed_actions.includes("cancel") && (
-            <button className="run-control" onClick={() => onAction("cancel")}><Icon name="stop" size={15} /> Остановить</button>
+            <button className="run-control" onClick={() => onAction("cancel")}><Icon name="stop" size={15} /> {actionName(run, "cancel")}</button>
           )}
         </div>
       </div>
@@ -1408,7 +1410,7 @@ function WorkspacePanel({batch,runs,selected,onSelect}: {batch?:Batch; runs:Run[
   nodes.forEach(r => levels.set(r.member!.name, Math.max(0,...(r.member!.depends_on??[]).map(d=>(levels.get(d)??0)+1))));
   const waiting=nodes.some(r=>["cancelled","failed","attention_required","interrupted"].includes(r.status));
   return <section className="workspace-panel" aria-label="Граф Workspace">
-    <strong>Workspace · {w.key}</strong> · {waiting ? "Нужно действие" : label(w.status)} {batch.paused && " · Пауза"}
+    <strong>Workspace · {w.key}</strong> · {w.status === "cancelled" ? "Остановлен" : waiting ? "Нужно действие" : label(w.status)} {batch.paused && " · Пауза"}
     <div className="workspace-flow">
       {[...new Set(levels.values())].sort((a,b)=>a-b).map(level=>
         <div key={level} className="workspace-level">
@@ -1417,13 +1419,13 @@ function WorkspacePanel({batch,runs,selected,onSelect}: {batch?:Batch; runs:Run[
               <button aria-pressed={r.id===selected} onClick={()=>onSelect(r.id)}>
                 <strong>{r.member!.name}</strong>
                 {r.member?.depends_on?.length ? <small>После {r.member.depends_on.join(", ")}</small> : null}
-                <span>{label(r.status)}</span><code>{r.candidate_sha.slice(0,8)}</code>
+                <span>{r.member?.merged ? "MR слит" : label(r.status)}</span><code>{r.candidate_sha.slice(0,8)}</code>
               </button>
               {r.publication?.mr_url && <a href={r.publication.mr_url} target="_blank" rel="noreferrer">MR !{r.publication.mr_iid} · CI {r.publication.status}</a>}
             </div>)}
         </div>)}
     </div>
-    {w.message && <p role="alert">{w.message} · После исправления продолжи очередь.</p>}
+    {w.status === "cancelled" ? <p>Чтобы продолжить Workspace, выберите остановленный компонент и укажите причину.</p> : w.message && <p role="alert">{w.message} · После исправления продолжи очередь.</p>}
     <details><summary>Общий план и проверки</summary>
       <pre>{w.plan}</pre>
       {w.artifacts?.map((a,i)=><button key={a} aria-pressed={artifact===a} onClick={()=>setArtifact(artifact===a ? "" : a)}>{["Ревью","Контракты","Интеграция"][i]}</button>)}
@@ -1459,9 +1461,11 @@ function BatchItem({
         {batch.title || batch.id.slice(0, 8)} ·{" "}
         {batch.paused ? "Пауза" : batch.workspace ? label(batch.workspace.status) : "Активна"}
       </summary>
-      <button disabled={mutation.isPending} onClick={() => mutation.mutate()}>
-        {batch.paused ? "Продолжить очередь" : "Пауза очереди"}
-      </button>
+      {batch.workspace?.status !== "cancelled" && (
+        <button disabled={mutation.isPending} onClick={() => mutation.mutate()}>
+          {batch.paused ? "Продолжить очередь" : "Пауза очереди"}
+        </button>
+      )}
       <ErrorMessage error={mutation.error} />
       {batch.run_ids.map((id) => (
         <button className="batch-run" key={id} onClick={() => onSelect(id)}>

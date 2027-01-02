@@ -33,6 +33,28 @@ func (e *Engine) Upstream(ctx context.Context, r contract.Run) (string, error) {
 	return fmt.Sprintf("%s %s\n%.12000s\n", r.Member.Name, r.CandidateSHA, process.Redact(patch, e.secrets(r))), nil
 }
 
+// Previously merged components are immutable inputs. Verify the original
+// delivery and remote identity, then include them in all joint checks.
+func (e *Engine) workspaceReady(ctx context.Context, r contract.Run) error {
+	if !r.Member.Merged {
+		return e.readiness(ctx, r)
+	}
+	if r.Publication == nil || !r.Publication.Ready || r.Publication.DeliveredAt == "" || r.Gates["publication"].SHA != r.CandidateSHA {
+		return contract.Fail("evidence_stale", "missing merged delivery")
+	}
+	if err := checkSources(ctx, r); err != nil {
+		return err
+	}
+	mr, err := e.Publication.CheckMerge(ctx, r)
+	if err != nil {
+		return err
+	}
+	if mr.State != "merged" {
+		return contract.Fail("evidence_stale", "peer no longer merged")
+	}
+	return workspace.Clean(ctx, filepath.Join(e.Store.RunDir(r.ID), "work"), r.CandidateSHA, r.Branch)
+}
+
 // Run the operator's review, contract and integration commands against
 // disposable clones, never the author's worktrees. Store evidence per SHA set.
 func (e *Engine) VerifyWorkspace(ctx context.Context, b contract.Batch, runs []contract.Run) error {
@@ -53,7 +75,7 @@ func (e *Engine) VerifyWorkspace(ctx context.Context, b contract.Batch, runs []c
 	var secrets []string
 	refs := map[string]map[string]string{}
 	for _, r := range runs {
-		if err := e.readiness(ctx, r); err != nil {
+		if err := e.workspaceReady(ctx, r); err != nil {
 			return fmt.Errorf("%s: %w", r.Member.Name, err)
 		}
 		name := r.Member.Name
@@ -77,6 +99,18 @@ func (e *Engine) VerifyWorkspace(ctx context.Context, b contract.Batch, runs []c
 		argv []string
 	}{{"review", w.Checks.Review}, {"contracts", w.Checks.Contracts}, {"integration", w.Checks.Integration}}
 	for _, check := range checks {
+		current, peers, err := e.Store.Workspace(ctx, b.ID)
+		if err != nil {
+			return err
+		}
+		if current.Paused || current.Revision != b.Revision || len(peers) != len(runs) {
+			return contract.Fail("revision_conflict", "workspace changed before check")
+		}
+		for i, r := range peers {
+			if r.ID != runs[i].ID || r.Revision != runs[i].Revision {
+				return contract.Fail("revision_conflict", "workspace member changed before check")
+			}
+		}
 		if check.name == "review" && w.Checks.ReviewByModel {
 			// An operator clarification, restart or refreshed local checks
 			// must not erase a confirmed defect on the same commits.
@@ -121,7 +155,7 @@ func (e *Engine) VerifyWorkspace(ctx context.Context, b contract.Batch, runs []c
 		}
 	}
 	for _, r := range runs {
-		if err := e.readiness(ctx, r); err != nil {
+		if err := e.workspaceReady(ctx, r); err != nil {
 			return err
 		}
 	}
@@ -143,8 +177,11 @@ func (e *Engine) CheckWorkspace(ctx context.Context, b contract.Batch, runs []co
 		}
 	}
 	for _, r := range runs {
-		if err := e.readiness(ctx, r); err != nil {
+		if err := e.workspaceReady(ctx, r); err != nil {
 			return err
+		}
+		if r.Member.Merged {
+			continue
 		}
 		if err := checkNoteEvidence(r); err != nil {
 			return err
@@ -158,14 +195,21 @@ func (e *Engine) CheckWorkspace(ctx context.Context, b contract.Batch, runs []co
 
 func (e *Engine) FinishWorkspace(ctx context.Context, b contract.Batch, runs []contract.Run) error {
 	for _, r := range runs {
+		if r.Member.Merged {
+			continue
+		}
 		if err := e.Publication.ConfirmDelivery(ctx, r); err != nil {
 			return err
 		}
 	}
 	for i := range runs {
 		r := &runs[i]
-		if err := e.readiness(ctx, *r); err != nil {
+		if err := e.workspaceReady(ctx, *r); err != nil {
 			return err
+		}
+		if r.Member.Merged {
+			r.Status = "delivered"
+			continue
 		}
 		r.Publication.ReadyPending = false
 		r.Publication.DeliveredAt = contract.Now()

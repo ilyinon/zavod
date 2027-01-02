@@ -74,6 +74,20 @@ func (s *Store) ApplyBatch(ctx context.Context, id string, a contract.Action) (c
 	if a.Action != "pause" && a.Action != "resume" {
 		return contract.Receipt{}, contract.Fail("invalid_input", "неверное действие batch")
 	}
+	if b.Workspace != nil && a.Action == "resume" {
+		if b.Workspace.Status == "cancelled" {
+			return contract.Receipt{}, contract.Fail("invalid_transition", "resume a cancelled workspace through a component")
+		}
+		for _, id := range b.RunIDs {
+			r, err := readRun(ctx, tx, id)
+			if err != nil {
+				return contract.Receipt{}, err
+			}
+			if r.Publication != nil && r.Publication.ReadyPending {
+				return contract.Receipt{}, contract.Fail("invalid_transition", "finish Draft recovery before resuming workspace")
+			}
+		}
+	}
 	b.Paused = a.Action == "pause"
 	if !b.Paused && b.Workspace != nil && b.Workspace.Status == "attention_required" {
 		b.Workspace.Status = "building"
