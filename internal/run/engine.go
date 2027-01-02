@@ -862,6 +862,14 @@ Context:
 				}
 			}
 		}
+		// A contaminated snapshot cannot support a durable verdict or another attempt.
+		var snapshotErr error
+		if policy.checkSnapshot != nil {
+			snapshotErr = policy.checkSnapshot()
+			if snapshotErr != nil {
+				callErr = snapshotErr
+			}
+		}
 		reusable := callErr == nil
 		if strings.HasPrefix(role, "review_") && callErr == nil {
 			reusable = result["complete"].(bool)
@@ -875,6 +883,9 @@ Context:
 		}
 		if err = e.Store.Finish(context.Background(), job, artifact, reusable, callErr); err != nil {
 			return nil, "", err
+		}
+		if snapshotErr != nil {
+			return nil, artifact.ID, snapshotErr
 		}
 		if callErr == nil {
 			return result, artifact.ID, nil

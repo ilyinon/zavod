@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -134,6 +135,22 @@ func (e *Engine) VerifyWorkspace(ctx context.Context, b contract.Batch, runs []c
 				return fmt.Errorf("workspace review blocked for unchanged commits, artifact %s", previous)
 			}
 			id, err := e.reviewWorkspace(ctx, root, runs, version, secrets)
+			var failure *contract.Error
+			if errors.As(err, &failure) && failure.Code == "budget_exhausted" {
+				lead := &runs[0]
+				stop := &contract.Stop{Category: failure.Code, Message: failure.Message}
+				switch detail := failure.Details.(type) {
+				case string:
+					stop.Budget, stop.JobID = "provider_attempts", detail
+				case limitStop:
+					stop.Budget = detail.Key
+					if lead.Budgets == nil {
+						lead.Budgets = map[string]contract.Budget{}
+					}
+					lead.Budgets[detail.Key] = detail.Value
+				}
+				lead.Stop = stop
+			}
 			if _, blocked := err.(*blockedReview); blocked {
 				if w.BlockedSets == nil {
 					w.BlockedSets = map[string]string{}
@@ -161,11 +178,8 @@ func (e *Engine) VerifyWorkspace(ctx context.Context, b contract.Batch, runs []c
 				return fmt.Errorf("%s failed (%d), artifact %s", check.name, result.ExitCode, a.ID)
 			}
 		}
-		for _, r := range runs {
-			path := filepath.Join(root, r.Member.Name)
-			if err := workspace.Clean(ctx, path, r.CandidateSHA, ""); err != nil {
-				return fmt.Errorf("%s changed %s: %w", check.name, r.Member.Name, err)
-			}
+		if err := cleanWorkspace(ctx, root, runs, check.name); err != nil {
+			return err
 		}
 	}
 	for _, r := range runs {
@@ -174,6 +188,16 @@ func (e *Engine) VerifyWorkspace(ctx context.Context, b contract.Batch, runs []c
 		}
 	}
 	w.Verified = version
+	return nil
+}
+
+func cleanWorkspace(ctx context.Context, root string, runs []contract.Run, check string) error {
+	for _, r := range runs {
+		path := filepath.Join(root, r.Member.Name)
+		if err := workspace.Clean(ctx, path, r.CandidateSHA, ""); err != nil {
+			return fmt.Errorf("%s changed %s: %w", check, r.Member.Name, err)
+		}
+	}
 	return nil
 }
 

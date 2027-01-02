@@ -70,32 +70,67 @@ func (w workflow) matches(r contract.Run, p *contract.Publication, g *contract.G
 	return false
 }
 
+// Reject partial or shifting pages, including repeated rows across pages.
+type actionPages struct {
+	total int
+	seen  map[int]bool
+}
+
+func (a *actionPages) accept(page, total, count int) bool {
+	if page == 1 {
+		a.total = total
+		a.seen = map[int]bool{}
+	}
+	return total == a.total && total >= len(a.seen) && count == min(100, total-len(a.seen))
+}
+func (a *actionPages) add(id int) bool {
+	if id <= 0 || a.seen[id] {
+		return false
+	}
+	a.seen[id] = true
+	return true
+}
+
 // Bind required jobs to the newest runs for this head and repository. An
 // ambiguous job name across workflows must never turn into a green check.
 func (c *Client) actions(ctx context.Context, r contract.Run, p *contract.Publication) error {
 	g := r.Profile.Forge()
 	h := github{c}
+	p.PipelineID = 0
+	p.PipelineSHA = r.CandidateSHA
+	p.ObservedAt = contract.Now()
+	p.Status, p.Outcome, p.Jobs, p.Evidence = "waiting", "pending", nil, nil
+	var runs actionPages
 	latest := map[string]workflow{}
 	for page := 1; ; page++ {
 		if page > 10 {
 			return contract.Fail("ci_ambiguous", "GitHub Actions list exceeds API limit")
 		}
 		var list struct {
-			Total int        `json:"total_count"`
+			Total *int       `json:"total_count"`
 			Runs  []workflow `json:"workflow_runs"`
 		}
 		path := fmt.Sprintf("%s/actions/runs?head_sha=%s&per_page=100&page=%d", repoPath(g), url.QueryEscape(r.CandidateSHA), page)
 		if err := h.call(ctx, g, path, nil, &list); err != nil {
 			return err
 		}
-		if list.Total > 1000 {
+		if list.Total == nil || list.Runs == nil {
+			return nil
+		}
+		if *list.Total > 1000 {
 			return contract.Fail("ci_ambiguous", "too many workflow runs")
 		}
+		if !runs.accept(page, *list.Total, len(list.Runs)) {
+			return nil
+		}
 		for _, v := range list.Runs {
+			if !runs.add(v.ID) {
+				return nil
+			}
 			if !v.matches(r, p, g) {
 				continue
 			}
-			if v.Workflow < 1 || v.ID < 1 {
+			if v.Workflow < 1 {
 				return fmt.Errorf("invalid workflow id")
 			}
 			key := fmt.Sprintf("%d/%s", v.Workflow, v.Event)
@@ -103,34 +138,55 @@ func (c *Client) actions(ctx context.Context, r contract.Run, p *contract.Public
 				latest[key] = v
 			}
 		}
-		if page*100 >= list.Total {
+		if page*100 >= *list.Total {
 			break
 		}
 	}
 	var jobs []contract.JobEvidence
-	p.PipelineID = 0
-	p.PipelineSHA = r.CandidateSHA
-	p.ObservedAt = contract.Now()
-	p.Status = "waiting"
-	failed := false
+	failed, waiting := false, false
+	var pipelineID int
 	for _, v := range latest {
+		// An unfinished workflow can still add a required job with the same name.
+		if !slices.ContainsFunc(g.RequiredJobs, func(name string) bool {
+			id := g.GitHub.WorkflowIDs[name]
+			return id == 0 || id == v.Workflow
+		}) {
+			continue
+		}
+		waiting = waiting || v.Status != "completed"
+		var pages actionPages
 		for page := 1; ; page++ {
 			if page > 10 {
 				return contract.Fail("ci_ambiguous", "too many Actions jobs")
 			}
 			var data struct {
-				Total int `json:"total_count"`
+				Total *int `json:"total_count"`
 				Jobs  []actionJob
 			}
 			path := fmt.Sprintf("%s/actions/runs/%d/jobs?filter=latest&per_page=100&page=%d", repoPath(g), v.ID, page)
 			if err := h.call(ctx, g, path, nil, &data); err != nil {
 				return err
 			}
+			if data.Total == nil || data.Jobs == nil {
+				return nil
+			}
+			if *data.Total > 1000 {
+				return contract.Fail("ci_ambiguous", "too many Actions jobs")
+			}
+			if !pages.accept(page, *data.Total, len(data.Jobs)) {
+				return nil
+			}
 			for _, j := range data.Jobs {
+				if !pages.add(j.ID) {
+					return nil
+				}
+				if id := g.GitHub.WorkflowIDs[j.Name]; id != 0 && id != v.Workflow {
+					continue
+				}
 				if !slices.Contains(g.RequiredJobs, j.Name) {
 					continue
 				}
-				if j.Run != v.ID || j.ID < 1 || j.SHA != r.CandidateSHA {
+				if j.Run != v.ID || j.SHA != r.CandidateSHA {
 					return contract.Fail("evidence_stale", "Actions job does not match candidate")
 				}
 				state := actionStatus(j.Status, j.Conclusion)
@@ -140,7 +196,7 @@ func (c *Client) actions(ctx context.Context, r contract.Run, p *contract.Public
 				if state == "failed" {
 					failed = true
 				}
-				p.PipelineID = max(v.ID, p.PipelineID)
+				pipelineID = max(v.ID, pipelineID)
 				evidence := contract.JobEvidence{Name: j.Name, PipelineID: v.ID, JobID: j.ID, Status: state}
 				if state == "failed" {
 					for _, step := range j.Steps {
@@ -152,12 +208,13 @@ func (c *Client) actions(ctx context.Context, r contract.Run, p *contract.Public
 				}
 				jobs = append(jobs, evidence)
 			}
-			if page*100 >= data.Total {
+			if page*100 >= *data.Total {
 				break
 			}
 		}
 	}
-	if len(latest) > 0 {
+	p.PipelineID = pipelineID
+	if len(latest) > 0 && !waiting {
 		p.Status = "success"
 	}
 	if failed {

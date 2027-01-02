@@ -350,7 +350,11 @@ type Run struct {
 func (r *Run) Actions() {
 	r.AllowedActions = []string{}
 	if r.Member != nil {
+		jointBudget := r.Member.Lead && (r.Status == "workspace_local" || r.Status == "workspace_ci") && r.Stop != nil && r.Stop.Category == "budget_exhausted"
 		if r.Member.Merged {
+			if jointBudget {
+				r.AllowedActions = []string{"extend"}
+			}
 			return
 		}
 		if r.Status == "cancelled" && r.Member.Suspended != nil {
@@ -366,6 +370,9 @@ func (r *Run) Actions() {
 		case "workspace_local", "workspace_ci":
 			if r.Publication == nil || !r.Publication.ReadyPending {
 				r.AllowedActions = []string{"answer", "cancel", "revalidate"}
+				if jointBudget {
+					r.AllowedActions = append(r.AllowedActions, "extend")
+				}
 			}
 			return
 		case "verified_local", "delivered":

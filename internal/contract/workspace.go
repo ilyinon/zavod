@@ -28,6 +28,7 @@ type WorkspaceChecks struct {
 	Integration   []string `json:"integration"`
 }
 type WorkspaceRun struct {
+	ClosedMRs       map[string]bool   `json:"closed_mrs,omitempty"`
 	SuspendedStatus string            `json:"suspended_status,omitempty"`
 	BlockedSets     map[string]string `json:"blocked_sets,omitempty"`
 	Key             string            `json:"key"`

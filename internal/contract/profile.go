@@ -125,6 +125,7 @@ type FeedbackPolicy struct {
 	MaxRepairs int    `json:"max_repair_rounds,omitempty"`
 }
 type GitHub struct {
+	WorkflowIDs  map[string]int `json:"workflow_ids,omitempty"`
 	Repository   string         `json:"repository"`
 	AuthEnv      string         `json:"auth_env"`
 	TargetBranch string         `json:"target_branch"`
@@ -325,6 +326,13 @@ func (p Profile) Validate(publish bool) error {
 				return fmt.Errorf("invalid required job")
 			}
 			names[name] = true
+		}
+		if g.GitHub != nil {
+			for name, id := range g.GitHub.WorkflowIDs {
+				if !names[name] || id < 1 {
+					return fmt.Errorf("invalid workflow ID for job %q", name)
+				}
+			}
 		}
 		for name, scope := range g.JobScopes {
 			if !names[name] || scope.ProjectID < 1 || scope.BridgePath == nil {

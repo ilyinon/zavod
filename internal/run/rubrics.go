@@ -81,10 +81,11 @@ func reviewTargetWithNotes(r contract.Run, plan bool, digest string) string {
 }
 
 type jobPolicy struct {
-	jointRoot  string
-	redactions []string
-	signals    review.Signals
-	validate   func([]byte) error
+	jointRoot     string
+	checkSnapshot func() error
+	redactions    []string
+	signals       review.Signals
+	validate      func([]byte) error
 }
 
 func (e *Engine) changedPaths(ctx context.Context, r contract.Run) ([]string, error) {
