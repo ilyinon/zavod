@@ -52,6 +52,7 @@ func OpenWithFaults(dir string, hook fault.Hook) (*Store, error) {
 	}
 	err = s.exec(context.Background(), "db.schema", `
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS delivery_scans(run_id TEXT PRIMARY KEY REFERENCES runs(id),revision INTEGER NOT NULL,failures INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS runs_status ON runs(json_extract(CAST(data AS TEXT), '$.status'));
 CREATE INDEX IF NOT EXISTS runs_issue ON runs(rtrim(json_extract(CAST(data AS TEXT),'$.profile.sources.jira.url'),'/'),json_extract(CAST(data AS TEXT),'$.documents[0].id'));
 CREATE TABLE IF NOT EXISTS jira_outbox(id INTEGER PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(id),kind TEXT NOT NULL,ref TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,posted INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0,detail TEXT NOT NULL DEFAULT '',UNIQUE(run_id,kind,ref));
@@ -109,6 +110,18 @@ func event(ctx context.Context, tx *sql.Tx, scope string, revision int64, kind s
 	_, err = tx.ExecContext(ctx, "INSERT INTO events(scope,revision,kind,at,data) VALUES(?,?,?,?,?)", scope, revision, kind, contract.Now(), data)
 	return err
 }
+
+// Tie the one-shot readback to this delivery transaction. Acknowledging
+// an older read must never consume a subsequent delivery's request.
+func scheduleDeliveryScan(ctx context.Context, tx *sql.Tx, r contract.Run) error {
+	g := r.Profile.Forge()
+	if r.Status != "delivered" || g == nil || len(g.ReviewerIDs) == 0 || r.Publication == nil || r.Publication.MRIID == 0 || (r.Member != nil && r.Member.Merged) {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "INSERT INTO delivery_scans(run_id,revision) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision,failures=0", r.ID, r.Revision+1)
+	return err
+}
+
 func writeRun(ctx context.Context, tx *sql.Tx, r *contract.Run, kind string) error {
 	if kind == "run.created" || kind == "control.applied" && r.Status == "queued" {
 		if err := checkRunIssue(ctx, tx, r); err != nil {

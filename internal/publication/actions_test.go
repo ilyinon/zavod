@@ -17,7 +17,7 @@ func TestGitHubActionsEvidence(t *testing.T) {
 	for _, tc := range []struct{ scenario, want string }{
 		{"waiting", "pending"}, {"arrived", "ambiguous"}, {"pinned", "passed"}, {"missing_scope", "pending"},
 		{"partial_runs", "pending"}, {"partial_jobs", "pending"},
-		{"success", "passed"}, {"failure", "code_failure"}, {"other_repo", "pending"}, {"other_pr", "pending"}, {"wrong_base", "pending"}, {"old_target", "pending"}, {"unbound", "pending"},
+		{"workflow_cancelled", "cancelled"}, {"workflow_failed", "workflow_failed"}, {"success", "passed"}, {"failure", "code_failure"}, {"other_repo", "pending"}, {"other_pr", "pending"}, {"wrong_base", "pending"}, {"old_target", "pending"}, {"unbound", "pending"},
 		{"old_sha", "error"}, {"duplicate", "ambiguous"}, {"rerun", "pending"}, {"skipped", "pending"},
 	} {
 		t.Run(tc.scenario, func(t *testing.T) {
@@ -64,6 +64,15 @@ func TestGitHubActionsEvidence(t *testing.T) {
 					job["conclusion"] = "skipped"
 				}
 				jobs := []any{job}
+				if tc.scenario == "workflow_cancelled" {
+					run["conclusion"] = "cancelled"
+				}
+				if tc.scenario == "workflow_failed" {
+					run["conclusion"] = "failure"
+					lint := maps.Clone(job)
+					lint["id"], lint["name"], lint["conclusion"] = 24, "lint", "failure"
+					jobs = append(jobs, lint)
+				}
 				if tc.scenario == "duplicate" {
 					copyJob := maps.Clone(job)
 					copyJob["id"] = 24
@@ -105,6 +114,9 @@ func TestGitHubActionsEvidence(t *testing.T) {
 			ctx := context.Background()
 			p := r.Publication
 			err := c.actions(ctx, r, p)
+			if tc.scenario == "workflow_failed" && (p.Status != "failed" || p.Jobs["unit"] != "success") {
+				t.Fatal(p.Status, p.Jobs)
+			}
 			if tc.want == "error" {
 				if err == nil {
 					t.Fatal("accepted stale job")

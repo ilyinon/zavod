@@ -144,6 +144,7 @@ func (c *Client) actions(ctx context.Context, r contract.Run, p *contract.Public
 	}
 	var jobs []contract.JobEvidence
 	failed, waiting := false, false
+	var workflowBlock string
 	var pipelineID int
 	for _, v := range latest {
 		// An unfinished workflow can still add a required job with the same name.
@@ -191,7 +192,18 @@ func (c *Client) actions(ctx context.Context, r contract.Run, p *contract.Public
 				}
 				state := actionStatus(j.Status, j.Conclusion)
 				if state == "success" && actionStatus(v.Status, v.Conclusion) != "success" {
-					state = "pending"
+					// Keep successful job evidence when an unrelated job
+					// blocked the workflow. Only failed required jobs trigger repair.
+					switch actionStatus(v.Status, v.Conclusion) {
+					case "pending":
+						state = "pending"
+					case "canceled":
+						if workflowBlock == "" {
+							workflowBlock = "cancelled"
+						}
+					default:
+						workflowBlock = "workflow_failed"
+					}
 				}
 				if state == "failed" {
 					failed = true
@@ -222,6 +234,13 @@ func (c *Client) actions(ctx context.Context, r contract.Run, p *contract.Public
 	}
 	v := selectJobs(g, Pipeline{Status: p.Status, ID: p.PipelineID}, jobs)
 	p.Outcome, p.Jobs, p.Evidence = v.outcome, v.states, v.evidence
+	if workflowBlock != "" && (v.outcome == "passed" || v.outcome == "pending") {
+		p.Status, p.Outcome = "failed", workflowBlock
+		if workflowBlock == "cancelled" {
+			p.Status = "canceled"
+		}
+		return nil
+	}
 	if v.outcome == "pending" && slices.ContainsFunc(jobs, func(j contract.JobEvidence) bool { return j.Status == "pending" }) {
 		p.Status = "waiting"
 	}

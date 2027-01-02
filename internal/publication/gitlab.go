@@ -469,8 +469,14 @@ func (c *Client) ConfirmDelivery(ctx context.Context, r contract.Run) error {
 			err = contract.Fail("evidence_stale", "MR no longer ready")
 		}
 	}
-	if err == nil {
-		return nil
+	if err == nil && p.MRIID != 0 {
+		err = c.CheckFeedback(ctx, r)
+	}
+	var late *FeedbackChanged
+	if err == nil || errors.As(err, &late) {
+		// The owner must commit the notes alongside the existing Ready
+		// intent before attempting any external compensation.
+		return err
 	}
 	return c.withholdDelivery(ctx, r, err)
 }
@@ -496,10 +502,10 @@ func (c *Client) withholdDelivery(ctx context.Context, r contract.Run, cause err
 func (c *Client) CheckMerge(ctx context.Context, r contract.Run) (MR, error) {
 	p, g := r.Publication, r.Profile.Forge()
 	var mr MR
-	if err := c.request(ctx, g, "GET", projectPath(g)+"/merge_requests/"+strconv.Itoa(p.MRIID), nil, &mr); err != nil {
+	if err := c.backend(g).get(ctx, g, p.MRIID, &mr); err != nil {
 		return MR{}, err
 	}
-	if mr.ProjectID != g.ProjectID || mr.SourceProjectID != g.ProjectID || mr.TargetProjectID != g.ProjectID || mr.IID != p.MRIID || mr.Author.ID != p.UserID || mr.Source != r.Branch || mr.Target != g.TargetBranch || mr.SHA != r.CandidateSHA || mr.URL != p.MRURL {
+	if p.CandidateSHA != r.CandidateSHA || p.MRIID < 1 || p.UserID < 1 || !sameOrigin(mr.URL, g.BaseURL) || mr.ProjectID != g.ProjectID || mr.SourceProjectID != g.ProjectID || mr.TargetProjectID != g.ProjectID || mr.IID != p.MRIID || mr.Author.ID != p.UserID || mr.Source != r.Branch || mr.Target != g.TargetBranch || mr.SHA != r.CandidateSHA || mr.URL != p.MRURL {
 		return MR{}, contract.Fail("evidence_stale", "MR identity changed")
 	}
 	return mr, nil
@@ -676,6 +682,10 @@ func (c *Client) observe(ctx context.Context, r contract.Run, ready, canWrite bo
 			}
 			if !canWrite {
 				return false, c.save(ctx, r.ID, p)
+			}
+			// The graph and requirements reads can outlast a review.
+			if err := c.CheckFeedback(ctx, r); err != nil {
+				return false, err
 			}
 			// Persist the intent across polling, cancellation and restart.
 			p.ReadyPending = true

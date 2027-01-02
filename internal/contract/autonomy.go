@@ -31,16 +31,17 @@ type Sources struct {
 	Pages            []string          `json:"page_ids,omitempty"`
 }
 type Document struct {
-	Kind       string            `json:"kind,omitempty"`
-	Relation   string            `json:"relation,omitempty"`
-	Required   bool              `json:"required,omitempty"`
-	Acceptance map[string]string `json:"acceptance,omitempty"`
-	ID         string            `json:"id"`
-	URL        string            `json:"url"`
-	Version    int               `json:"version,omitempty"`
-	Updated    string            `json:"updated"`
-	Hash       string            `json:"sha256"`
-	Body       string            `json:"body,omitempty"`
+	Kind            string              `json:"kind,omitempty"`
+	Relation        string              `json:"relation,omitempty"`
+	Required        bool                `json:"required,omitempty"`
+	Acceptance      map[string]string   `json:"acceptance,omitempty"`
+	AcceptancePages map[string][]string `json:"acceptance_pages,omitempty"`
+	ID              string              `json:"id"`
+	URL             string              `json:"url"`
+	Version         int                 `json:"version,omitempty"`
+	Updated         string              `json:"updated"`
+	Hash            string              `json:"sha256"`
+	Body            string              `json:"body,omitempty"`
 }
 type Criterion struct {
 	ID       string `json:"id"`
@@ -86,6 +87,9 @@ func (p *Profile) BindAcceptance(doc Document) error {
 		text := strings.TrimSpace(doc.Acceptance[field])
 		if text == "" {
 			return fmt.Errorf("missing required Jira field %s", field)
+		}
+		if pages := doc.AcceptancePages[field]; len(pages) > 0 {
+			text += "\nConfluence page IDs: " + strings.Join(pages, ", ")
 		}
 		check := s.AcceptanceChecks[field]
 		criteria = append(criteria, Criterion{ID: "jira:" + field, Source: doc.URL + "#" + field, Expected: text, Check: check, Manual: check == ""})

@@ -26,7 +26,7 @@ Each selected custom field is mandatory. A Jira Cloud ADF criterion requires vis
 
 Set `sources.related` to true to load the parent, subtasks and directional issue links one hop from the primary ticket. Use `max_related` (1–8, default 8), `related_projects` (additional project keys, empty by default) and `blocked_by` (inward or outward labels, default ["is blocked by"]). Configure localized labels explicitly. Unfinished blockers stop import. A blocker outside the allowed projects stops import with `dependency_unverified` before any request to that project. Other out-of-scope links are ignored. Other issues provide context only. Confluence discovery includes their descriptions.
 
-The controller rechecks imported requirements before removing Draft and after final CI verification. A change invalidates delivery and restores Draft if needed. The controller compares issue content and relationships, ignoring timestamp-only changes on enriched Jira records. Legacy profiles retain strict timestamps. Page versions still count. With refresh_sources the controller rebuilds the source set and preserves operator clarifications. Read-only roles can inspect long optional documents in their temporary artifacts folder. The author receives those documents inline. Inputs remain untrusted.
+The controller rechecks imported requirements before removing Draft and after final CI verification. A change invalidates delivery and restores Draft if needed. The controller compares issue content and relationships, ignoring timestamp-only changes on enriched Jira records. Legacy profiles retain strict timestamps. Page versions still count. With discovery enabled, each acceptance field also retains its ordered Confluence page IDs. Changing a link invalidates the criterion even when both pages are already pinned. With refresh_sources the controller rebuilds the source set and preserves operator clarifications. Read-only roles can inspect long optional documents in their temporary artifacts folder. The author receives those documents inline. Inputs remain untrusted.
 
 ## Merge request feedback
 
@@ -46,11 +46,13 @@ Read-only refresh preserves the delivery timestamp. Actionable notes stay pendin
 
 Suggestions are recorded in groups of 16. Before a repair changes the source SHA, the controller collects up to 128 notes from one snapshot. Larger discussions first drain in groups of 16 for manual review. Individual comments above 8 KiB and requests exceeding the 128 KiB repair text budget require manual review.
 
-With reviewer IDs configured, the controller also reads current discussions before removing Draft and before committing delivery. A late repair request holds delivery and returns provisional Ready MRs to Draft. In a Workspace the affected component reenters implementation and the group repeats its joint checks.
+With reviewer IDs configured, the controller also reads current discussions before removing Draft and before committing delivery. A late repair request is saved before Draft restoration. It holds delivery and returns provisional Ready MRs to Draft. In a Workspace the affected component reenters implementation and the group repeats its joint checks.
+
+With reviewer IDs configured, each delivery schedules one final discussion read even when `watch_seconds` is zero. The request survives a restart, honors the quiet period and stops after three read failures. Only periodic polling or a manual check picks up comments arriving after that read.
 
 Before replacing an MR head, the controller confirms Draft and reads discussions again against the prior SHA. New actionable versions reopen implementation with the outstanding requests. A quiet period postpones the push. GitLab cannot atomically lock discussions with a Git push. A comment arriving after the final read can still require a new command against the updated SHA.
 
-Cancelling a provisional Ready change blocks resume until the controller confirms Draft. Retry the same cancellation operation ID to reconcile immediately. The controller also checks stopped runs every five seconds and on startup. After confirmation, the saved receipt contains the revision to use for resume.
+Cancelling a provisional Ready change blocks resume until the controller confirms Draft. Retry the same cancellation operation ID to reconcile immediately. The controller also checks stopped runs every five seconds and on startup. After confirmation, the saved receipt contains the revision to use for resume. If the exact reviewed MR already merged, cancellation preserves pending feedback and blocks resume. Move the remaining work to a new task.
 
 ## JQL queue
 

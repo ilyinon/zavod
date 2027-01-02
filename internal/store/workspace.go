@@ -93,6 +93,11 @@ func (s *Store) SaveWorkspace(ctx context.Context, b contract.Batch, runs []cont
 		if r.ID != cur.ID || cur.Revision != r.Revision || cur.BatchID != b.ID {
 			return contract.Fail("revision_conflict", "workspace member changed")
 		}
+		if cur.Status != "delivered" && r.Status == "delivered" {
+			if err = scheduleDeliveryScan(ctx, tx, r); err != nil {
+				return err
+			}
+		}
 		if contract.Digest(cur) != contract.Digest(r) {
 			if err = writeRun(ctx, tx, &r, "workspace.changed"); err != nil {
 				return err

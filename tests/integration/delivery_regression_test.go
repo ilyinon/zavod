@@ -99,17 +99,14 @@ func TestRevertedCodeBlocker(t *testing.T) {
 }
 
 func TestDeliveryFeedbackBarrier(t *testing.T) {
-	for _, after := range []bool{false, true} {
-		name := "during_ci"
-		if after {
-			name = "after_ready"
-		}
+	for _, name := range []string{"during_ci", "after_ready", "during_final_jobs"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, stop := context.WithTimeout(t.Context(), 50*time.Second)
 			defer stop()
 			var server workspaceRemote
-			server.duringCI.Store(!after)
-			server.afterReady.Store(after)
+			server.duringCI.Store(name == "during_ci")
+			server.afterReady.Store(name == "after_ready")
+			server.duringFinalJobs.Store(name == "during_final_jobs")
 			s, id := singleDelivery(t, ctx, &server, "", true)
 			s.Engine.Execute(ctx, id)
 			r, err := s.Store.Get(ctx, id)
@@ -119,7 +116,7 @@ func TestDeliveryFeedbackBarrier(t *testing.T) {
 			if len(r.Notes) != 1 || server.pushes.Load() != 1 || !server.draft.Load() || !r.Notes[0].Pending || r.Publication.Ready {
 				t.Fatal("missed feedback", r.Status, r.Stop, r.Notes)
 			}
-			if !after && server.readyWrites.Load() != 0 {
+			if name == "during_ci" && server.readyWrites.Load() != 0 {
 				t.Fatal("premature Ready")
 			}
 			s.Engine.Execute(ctx, id)
@@ -328,4 +325,121 @@ func TestFeedbackDraftRetryAfterRestart(t *testing.T) {
 	if err != nil || again.Revision != rec.Revision || remote.restores.Load() != 2 {
 		t.Fatal("non-idempotent feedback", err)
 	}
+}
+
+func TestMergedSingleFeedbackCancellation(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 45*time.Second)
+	defer stop()
+	var remote workspaceRemote
+	s, id := singleDelivery(t, ctx, &remote, "", true)
+	s.Engine.Execute(ctx, id)
+	r, err := s.Store.Get(ctx, id)
+	if err != nil || r.Status != "delivered" {
+		t.Fatal(r.Status, err)
+	}
+	remote.comment.Store(true)
+	remote.denyDraft.Store(true)
+	a := contract.Action{Action: "feedback", OperationID: contract.ID(), ExpectedRevision: r.Revision}
+	if _, err = s.Action(ctx, id, a); err == nil {
+		t.Fatal("accepted failed Draft")
+	}
+	remote.denyDraft.Store(false)
+	remote.merged.Store(true)
+	if _, err = s.Action(ctx, id, a); err == nil {
+		t.Fatal("resumed against merged MR")
+	}
+	q, err := s.Store.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := contract.Action{Action: "cancel", OperationID: contract.ID(), ExpectedRevision: q.Revision}
+	c.Params.Reason = "MR merged"
+	first, err := s.Action(ctx, id, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Shutdown()
+	svc := control.New(ctx, s.Store)
+	defer svc.Shutdown()
+	again, err := svc.Action(ctx, id, c)
+	if err != nil || first.Revision != again.Revision || again.Run == nil {
+		t.Fatal("cancel replay", err)
+	}
+	p := again.Run
+	if p.Status != "cancelled" || p.Publication.ReadyPending || p.FeedbackOperation != "" || p.CancelOperation != "" || len(p.AllowedActions) > 0 || len(p.Notes) != 1 || !p.Notes[0].Pending || remote.writesAfterMerge.Load() != 0 || p.Stop == nil || p.Stop.Category != "merged_target" {
+		t.Fatal("unsafe cancellation", p.Status, p.Stop, p.AllowedActions)
+	}
+}
+
+func TestLateFeedbackSurvivesDraftFailure(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 45*time.Second)
+	defer stop()
+	var remote workspaceRemote
+	remote.afterReady.Store(true)
+	remote.denyDraft.Store(true)
+	s, id := singleDelivery(t, ctx, &remote, "", true)
+	s.Engine.Execute(ctx, id)
+	q, err := s.Store.Get(ctx, id)
+	if err != nil || q.Status != "attention_required" || !q.Publication.ReadyPending || len(q.Notes) != 1 || !q.Notes[0].Pending || q.Phase != "implement" || remote.pushes.Load() != 1 || remote.restores.Load() == 0 {
+		t.Fatal("lost feedback", q.Status, q.Stop, q.Phase, q.Notes, err)
+	}
+	s.Shutdown()
+	remote.comment.Store(false)
+	remote.afterReady.Store(false)
+	remote.denyDraft.Store(false)
+	svc := control.New(ctx, s.Store)
+	defer svc.Shutdown()
+	if err := svc.Engine.Publication.ReconcileDraft(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	p, err := svc.Store.Get(ctx, id)
+	if err != nil || !remote.draft.Load() {
+		t.Fatal("Draft not restored", err)
+	}
+	groupAction(t, ctx, svc, p, "resume")
+	svc.Engine.Execute(ctx, id)
+	p, err = svc.Store.Get(ctx, id)
+	if err != nil || p.Status != "delivered" || len(p.Notes) != 1 || p.Notes[0].Pending || p.FeedbackRounds != 1 || remote.pushes.Load() != 2 || p.CandidateSHA == q.CandidateSHA {
+		t.Fatal("missing repair", p.Status, p.Stop, p.Notes, err)
+	}
+}
+
+func TestGitLabEmptyPromisedPage(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 45*time.Second)
+	defer stop()
+	var remote workspaceRemote
+	remote.emptyNext.Store(true)
+	s, id := singleDelivery(t, ctx, &remote, "", true)
+	s.Engine.Execute(ctx, id)
+	p, err := s.Store.Get(ctx, id)
+	if err != nil || p.Status != "queued" || p.NextPoll == 0 || remote.secondPage.Load() == 0 || !remote.draft.Load() || remote.readyWrites.Load() != 0 {
+		t.Fatal("expected transient retry", p.Status, p.Stop, err)
+	}
+	remote.emptyNext.Store(false)
+	s.Engine.Execute(ctx, id)
+	p, err = s.Store.Get(ctx, id)
+	if err != nil || p.Status != "delivered" {
+		t.Fatal("retry", p.Status, p.Stop, err)
+	}
+}
+
+func TestWorkspaceLateFeedbackSurvivesDraftFailure(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 75*time.Second)
+	defer stop()
+	servers := make([]workspaceRemote, 2)
+	servers[1].afterReady.Store(true)
+	servers[1].denyDraft.Store(true)
+	s, id := startGroup(t, ctx, feedbackGroup(t, servers))
+	_, runs := awaitGroup(t, ctx, s.Store, id, "attention_required")
+	r := runs[0]
+	if !r.Publication.ReadyPending || r.Status != "queued" || r.Phase != "implement" || len(r.Notes) != 1 || !r.Notes[0].Pending || servers[1].pushes.Load() != 1 || !servers[0].draft.Load() {
+		t.Fatal("feedback or peer compensation lost", r.Status, r.Phase, r.Notes)
+	}
+	servers[1].comment.Store(false)
+	servers[1].afterReady.Store(false)
+	servers[1].denyDraft.Store(false)
+	waitWorkspaceCondition(t, ctx, func() bool {
+		_, peers, err := s.Store.Workspace(ctx, id)
+		return err == nil && !peers[0].Publication.ReadyPending && servers[1].draft.Load()
+	})
 }

@@ -98,15 +98,15 @@ type ghRef struct {
 	}
 }
 type pull struct {
-	Number       int
-	Node         string `json:"node_id"`
-	URL          string `json:"html_url"`
-	Head, Base   ghRef
-	Title, State string
-	Draft        bool
-	User         struct{ ID int }
-	Mergeable    *bool
-	MergeState   string `json:"mergeable_state"`
+	Number        int
+	Node          string `json:"node_id"`
+	URL           string `json:"html_url"`
+	Head, Base    ghRef
+	Title, State  string
+	Draft, Merged bool
+	User          struct{ ID int }
+	Mergeable     *bool
+	MergeState    string `json:"mergeable_state"`
 }
 
 func (p pull) convert(g *contract.GitLab) (MR, error) {
@@ -118,6 +118,8 @@ func (p pull) convert(g *contract.GitLab) (MR, error) {
 	m.Author.ID = p.User.ID
 	if p.State == "open" {
 		m.State = "opened"
+	} else if p.State == "closed" && p.Merged {
+		m.State = "merged"
 	}
 	switch {
 	case p.Mergeable == nil || p.MergeState == "unknown":

@@ -36,7 +36,7 @@ func TestCloudLookupAndOwnComment(t *testing.T) {
 			return nil, nil
 		}
 	})
-	pages, err := c.discover(context.Background(), "https://example.org/wiki/display/DEV/Some+Page", nil, 10)
+	pages, err := c.discover(context.Background(), "https://example.org/wiki/display/DEV/Some+Page", nil, 10, nil)
 	if err != nil || len(pages) != 1 || pages[0] != "44" {
 		t.Fatal(pages, err)
 	}

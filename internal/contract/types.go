@@ -383,6 +383,9 @@ func (r *Run) Actions() {
 			return
 		}
 	}
+	if r.Status == "cancelled" && r.Stop != nil && r.Stop.Category == "merged_target" {
+		return
+	}
 	if r.Status == "cancelled" && r.Publication != nil && r.Publication.ReadyPending {
 		// Recovery owns the MR until the cancellation is confirmed.
 		return

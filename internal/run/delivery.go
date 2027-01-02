@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"reviewloop/internal/contract"
+	"reviewloop/internal/publication"
 )
 
 func ciProblem(p *contract.Publication) (string, string) {
@@ -116,6 +117,10 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 		return timeout
 	}
 	ready, err := e.Publication.Observe(poll, r, verify)
+	var late *publication.FeedbackChanged
+	if errors.As(err, &late) {
+		return err
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -174,6 +179,9 @@ func (e *Engine) waitCI(ctx context.Context, r contract.Run) error {
 		}
 		if verify {
 			err := e.finishDelivery(poll, r, "delivered")
+			if errors.As(err, &late) {
+				return err
+			}
 			if err != nil && ctx.Err() == nil && poll.Err() != nil {
 				return timeout
 			}

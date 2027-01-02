@@ -143,6 +143,7 @@ func TestWorkspaceRejectsContractMismatch(t *testing.T) {
 
 // Two independent Git HTTP remotes, each with its own pipeline.
 type workspaceRemote struct {
+	duringFinalJobs, emptyNext                                atomic.Bool
 	drift, duringCI, afterReady, shortPage, linkPage, regress atomic.Bool
 	readyWrites, secondPage                                   atomic.Int32
 	deny, draft, denyDraft, merged, closed, comment           atomic.Bool
@@ -151,6 +152,7 @@ type workspaceRemote struct {
 }
 
 func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) string {
+	var readyDiscussion bool
 	ctx := context.Background()
 	root := t.TempDir()
 	remote := filepath.Join(root, "project.git")
@@ -288,6 +290,7 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 			}
 			_ = enc.Encode(mr)
 		case path == "/projects/42/merge_requests/7/discussions":
+			readyDiscussion = !mr.Draft
 			if created := state.trustedAt.Load(); created != nil {
 				fmt.Fprintf(w, `[{"id":"api-comment","notes":[{"id":45,"author":{"id":17},"created_at":%q,"body":"fix validation of empty requests"}]}]`, created.UTC().Format(time.RFC3339Nano))
 			} else if state.comment.Load() {
@@ -311,6 +314,17 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 		case path == "/projects/42/pipelines/1":
 			_ = enc.Encode(pipeline)
 		case path == "/projects/42/pipelines/1/jobs":
+			if readyDiscussion && state.duringFinalJobs.Load() {
+				state.comment.Store(true)
+			}
+			if state.emptyNext.Load() {
+				if r.URL.Query().Get("page") == "2" {
+					state.secondPage.Add(1)
+					fmt.Fprint(w, "[]")
+					return
+				}
+				w.Header().Set("X-Next-Page", "2")
+			}
 			if state.shortPage.Load() {
 				if state.linkPage.Load() {
 					w.Header().Set("X-Total-Pages", "2")

@@ -680,6 +680,25 @@ func (s *Service) finishFeedback(ctx context.Context, receipt contract.Receipt, 
 
 func (s *Service) reconcileStoppedDraft(ctx context.Context, cur contract.Run) error {
 	if cur.Member == nil {
+		// A merged review target cannot be made Draft. Only retire the
+		// intent after an exact, read-only identity and SHA check.
+		if cur.Status == "cancelled" && cur.Publication != nil && cur.Publication.ReadyPending && cur.Publication.MRIID > 0 && cur.Profile.Forge() != nil {
+			mr, err := s.Engine.Publication.CheckMerge(ctx, cur)
+			if err != nil {
+				return err
+			}
+			if mr.State == "merged" {
+				return s.Store.Update(ctx, cur.ID, func(r *contract.Run) error {
+					if r.Revision != cur.Revision {
+						return contract.Fail("revision_conflict", "cancellation changed")
+					}
+					r.Publication.ReadyPending = false
+					r.Publication.Ready = false
+					r.Stop = &contract.Stop{Category: "merged_target", Message: "MR уже слит. Перенесите замечания в новую задачу."}
+					return nil
+				})
+			}
+		}
 		return s.Engine.Publication.ReconcileDraft(ctx, cur.ID)
 	}
 	b, _, err := s.Store.Workspace(ctx, cur.BatchID)

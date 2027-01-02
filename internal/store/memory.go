@@ -63,6 +63,9 @@ func saveFact(ctx context.Context, tx *sql.Tx, r contract.Run, f Fact) error {
 
 func (s *Store) Complete(ctx context.Context, id string, fn func(*contract.Run) error, facts []Fact, artifacts ...contract.Artifact) error {
 	return s.update(ctx, id, "db.complete", fn, func(ctx context.Context, tx *sql.Tx, r contract.Run) error {
+		if err := scheduleDeliveryScan(ctx, tx, r); err != nil {
+			return err
+		}
 		for _, a := range artifacts {
 			if a.RunID != id {
 				return contract.Fail("invalid_input", "Артефакт другого запуска")

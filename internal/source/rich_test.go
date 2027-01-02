@@ -124,6 +124,7 @@ func TestAcceptanceLinkChange(t *testing.T) {
 			return reply(`{"key":"GO-1","id":"1","fields":{"summary":"Title","updated":"update-` + id + `","customfield_1":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Implement this specification","marks":[{"type":"link","attrs":{"href":"https://wiki.example/wiki/spaces/DEV/pages/` + id + `/Spec"}}]}]}]}}}`)
 		case strings.Contains(r.URL.Path, "/pages/"):
 			reads++
+			id := strings.TrimPrefix(r.URL.Path, "/wiki/api/v2/pages/")
 			return reply(`{"id":"` + id + `","title":"Spec","body":{"storage":{"value":"Spec-` + id + `"}},"version":{"number":3,"createdAt":"today"}}`)
 		}
 		t.Fatal(r.URL)
@@ -141,6 +142,20 @@ func TestAcceptanceLinkChange(t *testing.T) {
 	if len(before) != 2 || len(after) != 2 || before[1].ID != "123" || after[1].ID != "456" || reads != 2 || SameContent(before, after) || after[0].Acceptance["customfield_1"] != "Implement this specification" {
 		t.Error("lost acceptance link", len(before), len(after), reads)
 	}
+	t.Run("both_pages_already_pinned", func(t *testing.T) {
+		pinned := s
+		pinned.Pages = []string{"123", "456"}
+		first, err := loadContext(t.Context(), pinned, tr, "GO-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		id = "123"
+		second, err := loadContext(t.Context(), pinned, tr, "GO-1")
+		id = "456"
+		if err != nil || len(first) != 3 || len(second) != 3 || !SameContent(first[1:], second[1:]) || SameContent(first, second) {
+			t.Fatal("changed link with identical label and documents", err)
+		}
+	})
 	plain = true
 	check, err := loadContext(t.Context(), s, tr, "GO-1")
 	if err != nil || len(check) != 2 || check[1].ID != "456" {
