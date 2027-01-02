@@ -129,10 +129,14 @@ func writeRun(ctx context.Context, tx *sql.Tx, r *contract.Run, kind string) err
 	case "attention_required", "interrupted":
 		r.Clock.State = "human"
 	}
-	finalizeCancel := r.Status == "cancelled" && r.CancelOperation != "" && r.Publication != nil && !r.Publication.ReadyPending
-	cancelID := r.CancelOperation
-	if finalizeCancel {
-		r.CancelOperation = ""
+	var operation, action string
+	if r.Publication != nil && !r.Publication.ReadyPending {
+		if r.Status == "cancelled" && r.CancelOperation != "" {
+			operation, action = r.CancelOperation, "cancel"
+		} else if r.FeedbackOperation != "" {
+			operation, action = r.FeedbackOperation, "feedback"
+		}
+		r.CancelOperation, r.FeedbackOperation = "", ""
 	}
 	r.Revision++
 	r.UpdatedAt = contract.Now()
@@ -150,24 +154,24 @@ func writeRun(ctx context.Context, tx *sql.Tx, r *contract.Run, kind string) err
 	}
 	// A successful compensation changes the run revision. Commit its final
 	// receipt alongside the state so both retries and resume use that revision.
-	if finalizeCancel {
+	if operation != "" {
 		var receipt contract.Receipt
 		var raw []byte
-		if err := tx.QueryRowContext(ctx, "SELECT response FROM controls WHERE id=?", cancelID).Scan(&raw); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT response FROM controls WHERE id=?", operation).Scan(&raw); err != nil {
 			return err
 		}
 		if err := json.Unmarshal(raw, &receipt); err != nil {
 			return err
 		}
-		if receipt.RunID != r.ID || receipt.Action == nil || receipt.Action.Action != "cancel" {
-			return fmt.Errorf("invalid cancellation receipt")
+		if receipt.RunID != r.ID || receipt.Action == nil || receipt.Action.Action != action {
+			return fmt.Errorf("invalid Draft recovery receipt")
 		}
 		receipt.Run, receipt.Revision = r, r.Revision
 		raw, err = json.Marshal(receipt)
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, "UPDATE controls SET response=? WHERE id=?", raw, cancelID); err != nil {
+		if _, err = tx.ExecContext(ctx, "UPDATE controls SET response=? WHERE id=?", raw, operation); err != nil {
 			return err
 		}
 	}

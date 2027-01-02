@@ -87,6 +87,12 @@ func fakeCodex() {
 		ref.Path = "head/implemented.txt"
 	}
 	refs := []contract.Ref{ref}
+	if _, err := os.Stat(filepath.Join(root, "head", "notes.txt")); err == nil && strings.Contains(string(prompt), "Review the code.") {
+		refs = append(refs, contract.Ref{Path: "head/notes.txt", Line: 1})
+	}
+	if role == "adjudicator" && strings.Contains(string(prompt), "fixture_diff_proof") {
+		refs = []contract.Ref{{Path: "artifacts/diff.patch", Line: 1}}
+	}
 	if strings.Contains(string(prompt), "fixture_noop") {
 		refs = append(refs, contract.Ref{Path: "artifacts/plan.md", Line: 1})
 	}
@@ -209,6 +215,11 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 		}
 		if strings.Contains(string(prompt), "fixture_postreview") && !strings.Contains(string(prompt), "fixture_restore_original") {
 			if err = os.WriteFile(filepath.Join(root, "implemented.txt"), []byte("done\n\n"), 0644); err != nil {
+				panic(err)
+			}
+		}
+		if strings.Contains(string(prompt), "fixture_reintroduce_bad") && strings.Contains(string(prompt), "fixture_diff_proof") {
+			if err = os.WriteFile(filepath.Join(root, "notes.txt"), []byte("unrelated change"), 0644); err != nil {
 				panic(err)
 			}
 		}

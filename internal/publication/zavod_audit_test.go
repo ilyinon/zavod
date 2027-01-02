@@ -156,6 +156,9 @@ func TestGitLabPaginationHeaders(t *testing.T) {
 	}{
 		{"X-Per-Page", "1", false},
 		{"X-Next-Page", "2", false},
+		{"X-Total-Pages", "2", false},
+		{"Link", `<https://elsewhere.invalid/jobs?page=2>; rel="next", <./jobs?page=1>; rel="first"`, false},
+		{"Link", `</jobs?page=4>; rel="next"`, true},
 		{"X-Total", "2", false},
 		{"X-Next-Page", "3", true},
 		{"X-Page", "2", true},
@@ -164,7 +167,13 @@ func TestGitLabPaginationHeaders(t *testing.T) {
 		t.Run(tc.header+"="+tc.value, func(t *testing.T) {
 			c, r, _, _ := fixtureClient(t, false)
 			c.HTTP.Transport = fixtureTransport(func(q *http.Request) (*http.Response, error) {
+				if q.URL.Query().Get("page") == "3" && tc.header == "X-Per-Page" {
+					return auditReply(t, []int{})
+				}
 				if q.URL.Query().Get("page") == "2" {
+					if q.URL.Host == "elsewhere.invalid" {
+						t.Fatal("followed Link URL")
+					}
 					return auditReply(t, []int{2})
 				}
 				resp, err := auditReply(t, []int{1})
@@ -179,6 +188,27 @@ func TestGitLabPaginationHeaders(t *testing.T) {
 				}
 			} else if err != nil || len(got) != 2 || got[0] != 1 || got[1] != 2 {
 				t.Fatal(got, err)
+			}
+		})
+	}
+}
+
+func TestGitLabRejectsShiftingPages(t *testing.T) {
+	for _, mode := range []string{"duplicate", "conflict"} {
+		t.Run(mode, func(t *testing.T) {
+			c, r, _, _ := fixtureClient(t, false)
+			c.HTTP.Transport = fixtureTransport(func(q *http.Request) (*http.Response, error) {
+				resp, err := auditReply(t, []pipelineJob{{ID: 7, Name: "unit"}})
+				resp.Header.Set("X-Total", "2")
+				if mode == "conflict" {
+					resp.Header.Set("X-Total-Pages", "1")
+				}
+				return resp, err
+			})
+			jobs, err := pages[pipelineJob](t.Context(), c, r.Profile.GitLab, "/jobs")
+			var failure *contract.Error
+			if !errors.As(err, &failure) || failure.Code != "ci_transient" || jobs != nil {
+				t.Fatal("accepted unstable page", jobs, err)
 			}
 		})
 	}

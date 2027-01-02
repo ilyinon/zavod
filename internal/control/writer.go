@@ -119,7 +119,9 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 		}
 		state := mr.State
 		if state == "closed" {
-			return finish("skipped", "closed without merge", 0)
+			// A closed MR can reopen and merge between two controller reads.
+			// Keep its verified SHA under observation without posting to Jira.
+			return finish("pending", "closed without merge", 30*time.Minute)
 		}
 		if state != "merged" && state != "opened" {
 			return retry(errors.New("unknown MR state"))
@@ -155,7 +157,7 @@ func (s *Service) writeJira(ctx context.Context, e store.JiraEvent) error {
 			return retry(readErr)
 		}
 		if mr.State == "closed" {
-			return finish("skipped", "closed without merge", 0)
+			return finish("pending", "closed without merge", 30*time.Minute)
 		}
 		if mr.State != "merged" && !mr.Reviewable() {
 			return inactive(r)

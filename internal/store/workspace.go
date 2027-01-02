@@ -120,6 +120,11 @@ func changeWorkspaceState(ctx context.Context, tx *sql.Tx, r *contract.Run, acti
 		if w.Status != "cancelled" || w.SuspendedStatus == "" {
 			return contract.Fail("invalid_transition", "workspace is not suspended")
 		}
+		for _, reason := range w.RecoveryBlocks {
+			if reason == "merged_target" {
+				return contract.Fail("invalid_transition", "MR уже слит. Перенесите замечание в новую задачу.")
+			}
+		}
 		w.Status = w.SuspendedStatus
 		w.SuspendedStatus = ""
 		if err := checkRunIssue(ctx, tx, r); err != nil {

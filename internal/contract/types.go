@@ -276,6 +276,7 @@ type Sync struct {
 type Run struct {
 	Member                *Member               `json:"member,omitempty"`
 	Prepared              bool                  `json:"prepared,omitempty"`
+	FeedbackOperation     string                `json:"feedback_operation,omitempty"`
 	CancelOperation       string                `json:"cancel_operation,omitempty"`
 	JiraRoute             string                `json:"jira_route,omitempty"`
 	Scheduled             bool                  `json:"scheduled,omitempty"`

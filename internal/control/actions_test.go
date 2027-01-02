@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -49,14 +50,20 @@ func TestCancelReplayDoesNotStopLaterAttempt(t *testing.T) {
 	}
 }
 
-type readbackTransport struct{ calls int }
+type readbackTransport struct {
+	calls             int
+	draft, allowDraft bool
+}
 
 func (rt *readbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	rt.calls++
-	if req.Method != http.MethodGet {
+	if rt.allowDraft && req.Method == "PUT" && strings.HasSuffix(req.URL.Path, "/merge_requests/11") {
+		rt.draft = true
+	} else if req.Method != http.MethodGet {
 		return nil, errors.New("unexpected write")
 	}
 	body := `{"iid":11,"source_project_id":42,"target_project_id":42,"project_id":42,"source_branch":"feature","target_branch":"main","state":"opened","sha":"candidate","web_url":"https://gitlab.fixture/mr/11","author":{"id":7},"detailed_merge_status":"mergeable"}`
+	body = strings.Replace(body, `"iid":11`, fmt.Sprintf(`"iid":11,"title":"Fix","draft":%t`, rt.draft), 1)
 	switch {
 	case strings.HasSuffix(req.URL.Path, "/discussions"):
 		body = `[{"id":"a","notes":[{"id":1,"author":{"id":12},"body":"/zavod fix candidate handle nil input"}]}]`
@@ -136,7 +143,7 @@ func feedbackFixture(t *testing.T, auto bool, mode string) {
 	defer db.Close()
 	s := New(ctx, db)
 	defer s.Shutdown()
-	rt := &readbackTransport{}
+	rt := &readbackTransport{allowDraft: true}
 	s.Engine.Publication.HTTP.Transport = rt
 	t.Setenv("TEST_READBACK", "fixture")
 	r := contract.Run{ID: contract.ID(), Status: "delivered", Phase: "verify_delivery", BaseSHA: "target", CandidateSHA: "candidate", Branch: "feature", Publish: true,
@@ -175,7 +182,7 @@ func feedbackFixture(t *testing.T, auto bool, mode string) {
 		}
 		return
 	}
-	if rt.calls != 3 || after.Status != "queued" || after.Phase != "implement" || after.FeedbackSource != "mr_feedback" || len(after.Notes) != 1 || !strings.Contains(after.Feedback, "nil input") || after.Publication.Ready || len(after.Gates) != 1 || after.Publication.MRIID != 11 {
+	if rt.calls != 6 || !rt.draft || after.FeedbackOperation != "" || after.Status != "queued" || after.Phase != "implement" || after.FeedbackSource != "mr_feedback" || len(after.Notes) != 1 || !strings.Contains(after.Feedback, "nil input") || after.Publication.Ready || len(after.Gates) != 1 || after.Publication.MRIID != 11 {
 		t.Fatalf("invalid feedback transition: %+v", after)
 	}
 }

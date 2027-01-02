@@ -105,3 +105,45 @@ func TestAcceptanceDocument(t *testing.T) {
 		}
 	}
 }
+
+func TestAcceptanceLinkChange(t *testing.T) {
+	t.Setenv("SRC_TOKEN", "fixture-secret")
+	t.Setenv("SRC_EMAIL", "fixture@example.org")
+	s := contract.Sources{Jira: contract.Endpoint{Edition: "cloud", URL: "https://jira.example", TokenEnv: "SRC_TOKEN", EmailEnv: "SRC_EMAIL"}, Confluence: &contract.Endpoint{Edition: "cloud", URL: "https://wiki.example/wiki", TokenEnv: "SRC_TOKEN", EmailEnv: "SRC_EMAIL"}, Discover: true, AcceptanceFields: []string{"customfield_1"}}
+	id := "123"
+	plain := false
+	reads := 0
+	tr := transport(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/remotelink"):
+			return reply("[]")
+		case strings.HasSuffix(r.URL.Path, "/GO-1"):
+			if plain {
+				return reply(`{"key":"GO-1","id":"1","fields":{"summary":"Title","updated":"today","customfield_1":"Implement this specification https://wiki.example/wiki/spaces/DEV/pages/456/Spec"}}`)
+			}
+			return reply(`{"key":"GO-1","id":"1","fields":{"summary":"Title","updated":"update-` + id + `","customfield_1":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Implement this specification","marks":[{"type":"link","attrs":{"href":"https://wiki.example/wiki/spaces/DEV/pages/` + id + `/Spec"}}]}]}]}}}`)
+		case strings.Contains(r.URL.Path, "/pages/"):
+			reads++
+			return reply(`{"id":"` + id + `","title":"Spec","body":{"storage":{"value":"Spec-` + id + `"}},"version":{"number":3,"createdAt":"today"}}`)
+		}
+		t.Fatal(r.URL)
+		return nil, nil
+	})
+	before, err := loadContext(context.Background(), s, tr, "GO-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id = "456"
+	after, err := loadContext(context.Background(), s, tr, "GO-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before) != 2 || len(after) != 2 || before[1].ID != "123" || after[1].ID != "456" || reads != 2 || SameContent(before, after) || after[0].Acceptance["customfield_1"] != "Implement this specification" {
+		t.Error("lost acceptance link", len(before), len(after), reads)
+	}
+	plain = true
+	check, err := loadContext(t.Context(), s, tr, "GO-1")
+	if err != nil || len(check) != 2 || check[1].ID != "456" {
+		t.Fatal("control", check, err)
+	}
+}

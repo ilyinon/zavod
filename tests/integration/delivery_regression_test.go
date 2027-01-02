@@ -35,15 +35,19 @@ func singleDelivery(t *testing.T, ctx context.Context, server *workspaceRemote, 
 
 func TestRevertedCodeBlocker(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		publish bool
-	}{{"local_answer", false}, {"published_feedback", true}} {
+		name               string
+		publish, unrelated bool
+	}{{"local_answer", false, false}, {"published_feedback", true, false}, {"local_diff_proof", false, true}, {"published_diff_proof", true, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			publish := tc.publish
 			ctx, stop := context.WithTimeout(t.Context(), 60*time.Second)
 			defer stop()
 			var server workspaceRemote
-			s, id := singleDelivery(t, ctx, &server, "fixture_major_once fixture_revert", publish)
+			task := "fixture_major_once fixture_revert"
+			if tc.unrelated {
+				task += " fixture_diff_proof"
+			}
+			s, id := singleDelivery(t, ctx, &server, task, publish)
 			s.Engine.Execute(ctx, id)
 			first, err := s.Store.Get(ctx, id)
 			wantStatus, wantPushes := "verified_local", int32(0)
@@ -78,8 +82,16 @@ func TestRevertedCodeBlocker(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			same, err := workspace.SameTree(ctx, s.Store.RunDir(id)+"/work", old, final.CandidateSHA)
-			if err != nil || !same || old == final.CandidateSHA || final.Status != "attention_required" || !final.Ledger[key].Pending() || final.Reopened != 1 || server.pushes.Load() != wantPushes || final.Publication != nil && final.Publication.Ready {
+			wantDiff := ""
+			if tc.unrelated {
+				refs := first.Ledger[key].Decision.Refs
+				if len(refs) != 1 || refs[0].Path != "artifacts/diff.patch" {
+					t.Fatal("expected diff-only proof", refs)
+				}
+				wantDiff = "notes.txt"
+			}
+			diff, err := workspace.Git(ctx, s.Store.RunDir(id)+"/work", "diff", "--name-only", old, final.CandidateSHA)
+			if err != nil || diff != wantDiff || old == final.CandidateSHA || final.Status != "attention_required" || !final.Ledger[key].Pending() || final.Reopened != 1 || server.pushes.Load() != wantPushes || final.Publication != nil && final.Publication.Ready {
 				t.Fatal("reverted defect accepted", err, final.Status, final.Stop, final.Reopened, server.pushes.Load())
 			}
 		})
@@ -135,15 +147,20 @@ func TestWorkspaceFeedbackDuringPeerCI(t *testing.T) {
 }
 
 func TestGitLabShortPage(t *testing.T) {
-	ctx, stop := context.WithTimeout(t.Context(), 45*time.Second)
-	defer stop()
-	var server workspaceRemote
-	server.shortPage.Store(true)
-	s, id := singleDelivery(t, ctx, &server, "", true)
-	s.Engine.Execute(ctx, id)
-	r, err := s.Store.Get(ctx, id)
-	if err != nil || r.Stop == nil || r.Stop.Category != "ci_ambiguous" || server.secondPage.Load() == 0 || !server.draft.Load() {
-		t.Fatal("missed duplicate on short page", r.Status, r.Stop, err)
+	for _, mode := range []string{"next_page", "link_and_pages"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 45*time.Second)
+			defer stop()
+			var server workspaceRemote
+			server.shortPage.Store(true)
+			server.linkPage.Store(mode == "link_and_pages")
+			s, id := singleDelivery(t, ctx, &server, "", true)
+			s.Engine.Execute(ctx, id)
+			r, err := s.Store.Get(ctx, id)
+			if err != nil || r.Stop == nil || r.Stop.Category != "ci_ambiguous" || server.secondPage.Load() == 0 || !server.draft.Load() {
+				t.Fatal("missed duplicate on short page", r.Status, r.Stop, err)
+			}
+		})
 	}
 }
 
@@ -207,5 +224,108 @@ func TestWorkspaceRecoveryConflict(t *testing.T) {
 				t.Fatal("missed repair after recovery")
 			}
 		})
+	}
+}
+
+func TestFeedbackRestoresDraftBeforeRepair(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 60*time.Second)
+	defer stop()
+	var remote workspaceRemote
+	s, id := singleDelivery(t, ctx, &remote, "fixture_major_once fixture_revert", true)
+	s.Engine.Execute(ctx, id)
+	r, err := s.Store.Get(ctx, id)
+	if err != nil || r.Status != "delivered" || remote.draft.Load() {
+		t.Fatal(r.Status, r.Stop, err)
+	}
+	remote.comment.Store(true)
+	remote.regress.Store(true)
+	groupAction(t, ctx, s, r, "feedback")
+	if !remote.draft.Load() {
+		t.Error("accepted repair while MR remained Ready")
+	}
+	s.Engine.Execute(ctx, id)
+	q, err := s.Store.Get(ctx, id)
+	if err != nil || q.Status != "attention_required" || len(q.Notes) != 1 || !q.Notes[0].Pending || q.Publication.Ready || !remote.draft.Load() || remote.pushes.Load() != 1 {
+		t.Fatal("stopped repair left MR ready", q.Status, q.Stop, err)
+	}
+}
+
+func TestWorkspaceCancelMergedFeedback(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 60*time.Second)
+	defer stop()
+	servers := make([]workspaceRemote, 2)
+	s, id := startGroup(t, ctx, feedbackGroup(t, servers))
+	_, p := awaitGroup(t, ctx, s.Store, id, "delivered")
+	s.Shutdown()
+	svc := control.New(ctx, s.Store)
+	defer svc.Shutdown()
+	servers[0].comment.Store(true)
+	groupAction(t, ctx, svc, p[1], "feedback")
+	servers[0].merged.Store(true)
+	_, q, err := s.Store.Workspace(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := contract.Action{Action: "cancel", OperationID: contract.ID(), ExpectedRevision: q[1].Revision}
+	a.Params.Reason = "stop"
+	first, err := svc.Action(ctx, q[1].ID, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Shutdown()
+	recovered := control.New(ctx, s.Store)
+	done := make(chan struct{})
+	go func() { defer close(done); recovered.Loop() }()
+	defer func() { recovered.Shutdown(); <-done }()
+	waitWorkspaceCondition(t, ctx, func() bool {
+		_, runs, err := s.Store.Workspace(ctx, id)
+		return err == nil && !runs[0].Publication.ReadyPending
+	})
+	again, err := recovered.Action(ctx, q[1].ID, a)
+	if err != nil || first.Revision != again.Revision || again.Run.CancelOperation != "" {
+		t.Fatal("incomplete cancellation", err)
+	}
+	b, z, err := s.Store.Workspace(ctx, id)
+	if err != nil || b.Workspace.Status != "cancelled" || z[1].Publication.ReadyPending || z[1].Publication.Ready || !z[1].Notes[0].Pending || servers[0].writesAfterMerge.Load() != 0 {
+		t.Fatal("unsafe compensation", err)
+	}
+	resume := contract.Action{OperationID: contract.ID(), Action: "resume", ExpectedRevision: z[0].Revision}
+	resume.Params.Reason = "continue"
+	if _, err := recovered.Action(ctx, z[0].ID, resume); err == nil || !strings.Contains(err.Error(), "уже слит") {
+		t.Fatal("must explain why repair cannot resume", err)
+	}
+}
+
+func TestFeedbackDraftRetryAfterRestart(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 45*time.Second)
+	defer stop()
+	var remote workspaceRemote
+	s, id := singleDelivery(t, ctx, &remote, "", true)
+	s.Engine.Execute(ctx, id)
+	first, err := s.Store.Get(ctx, id)
+	if err != nil || first.Status != "delivered" {
+		t.Fatal(first.Status, err)
+	}
+	remote.comment.Store(true)
+	remote.denyDraft.Store(true)
+	action := contract.Action{Action: "feedback", OperationID: contract.ID(), ExpectedRevision: first.Revision}
+	if _, err := s.Action(ctx, id, action); err == nil {
+		t.Fatal("unconfirmed Draft accepted")
+	}
+	pending, err := s.Store.Get(ctx, id)
+	if err != nil || !pending.Publication.ReadyPending || pending.FeedbackOperation != action.OperationID || len(pending.Notes) != 1 || !pending.Notes[0].Pending {
+		t.Fatal("missing durable feedback", err)
+	}
+	s.Shutdown()
+	remote.denyDraft.Store(false)
+	svc := control.New(ctx, s.Store)
+	defer svc.Shutdown()
+	rec, err := svc.Action(ctx, id, action)
+	if err != nil || rec.Run.FeedbackOperation != "" || rec.Run.Publication.ReadyPending || !remote.draft.Load() || len(rec.Run.Notes) != 1 {
+		t.Fatal("Draft retry", err)
+	}
+	again, err := svc.Action(ctx, id, action)
+	if err != nil || again.Revision != rec.Revision || remote.restores.Load() != 2 {
+		t.Fatal("non-idempotent feedback", err)
 	}
 }

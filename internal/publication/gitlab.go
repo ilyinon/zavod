@@ -403,7 +403,14 @@ func (c *Client) ReconcileDraft(ctx context.Context, id string) error {
 	if r.Profile.Forge() == nil || r.Publication.MRIID < 1 {
 		return contract.Fail("evidence_stale", "Missing MR identity for Draft recovery")
 	}
-	if err = c.restoreDraft(cleanup, r, nil); err != nil {
+	if r.FeedbackOperation != "" {
+		// This is a newly accepted review request, not compensation
+		// for a provisional Ready PUT. Require the exact reviewed SHA.
+		err = c.ensureDraft(cleanup, r, r.Publication)
+	} else {
+		err = c.restoreDraft(cleanup, r, nil)
+	}
+	if err != nil {
 		return err
 	}
 	return c.Store.Update(cleanup, id, func(cur *contract.Run) error {

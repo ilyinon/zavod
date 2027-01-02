@@ -48,7 +48,7 @@ func FuzzControllerTransitions(f *testing.F) {
 			must(err)
 			must(db.Recover(ctx))
 			svc = New(ctx, db)
-			svc.Engine.Publication.HTTP.Transport = &readbackTransport{}
+			svc.Engine.Publication.HTTP.Transport = &readbackTransport{allowDraft: true}
 		}
 		closeDB := func() { svc.Shutdown(); must(db.Close()) }
 		open()
@@ -148,6 +148,7 @@ func FuzzControllerTransitions(f *testing.F) {
 				if m.status == "delivered" {
 					next, phase = "queued", "implement"
 					m.pending = true
+					m.rev++ // Draft confirmation completes the feedback receipt.
 				}
 			}
 			rec, err := svc.Action(ctx, m.id, a)

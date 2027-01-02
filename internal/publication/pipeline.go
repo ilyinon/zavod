@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"mime"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -29,6 +30,7 @@ type pipelineJob struct {
 }
 
 type bridge struct {
+	ID         int    `json:"id"`
 	Name       string `json:"name"`
 	Status     string `json:"status"`
 	Downstream *struct {
@@ -37,13 +39,103 @@ type bridge struct {
 	} `json:"downstream_pipeline"`
 }
 
+// A Link can advertise another page even if the instance omits X-Next-Page.
+// Validate its page number, but never send credentials to a supplied URL.
+func nextLink(h http.Header, page int) (bool, error) {
+	next := false
+	for _, line := range h.Values("Link") {
+		for line != "" {
+			target, tail, ok := strings.Cut(strings.TrimSpace(line), ">")
+			if !ok || !strings.HasPrefix(target, "<") {
+				return false, fmt.Errorf("invalid Link")
+			}
+			params, rest, _ := strings.Cut(tail, ",")
+			line = rest
+			_, values, err := mime.ParseMediaType("link" + params)
+			if err != nil {
+				return false, err
+			}
+			if !slices.Contains(strings.Fields(values["rel"]), "next") {
+				continue
+			}
+			u, err := url.Parse(target[1:])
+			if err != nil || next || u.Query().Get("page") != strconv.Itoa(page+1) {
+				return false, fmt.Errorf("invalid next page")
+			}
+			next = true
+		}
+	}
+	return next, nil
+}
+
+type pageInfo struct{ total, pages, limit int }
+
+func (p *pageInfo) more(h http.Header, page, size, count int) (bool, error) {
+	bad := contract.Fail("ci_transient", "inconsistent GitLab pagination")
+	if raw := h.Get("X-Page"); raw != "" && raw != strconv.Itoa(page) {
+		return false, bad
+	}
+	for key, dst := range map[string]*int{"X-Total": &p.total, "X-Total-Pages": &p.pages, "X-Per-Page": &p.limit} {
+		if raw := h.Get(key); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 || *dst >= 0 && *dst != n {
+				return false, bad
+			}
+			*dst = n
+		}
+	}
+	if p.limit == 0 || p.limit > 0 && size > p.limit || p.total >= 0 && count > p.total {
+		return false, bad
+	}
+	if p.pages >= 0 && page > p.pages && !(page == 1 && size == 0) {
+		return false, bad
+	}
+	link, err := nextLink(h, page)
+	if err != nil {
+		return false, bad
+	}
+	next := h.Get("X-Next-Page")
+	if next != "" && next != strconv.Itoa(page+1) {
+		return false, bad
+	}
+	more := link || next != "" || p.total > count || p.pages > page
+	last := p.total == count || p.pages >= 0 && p.pages <= page || next == "" && h.Values("X-Next-Page") != nil
+	if more && (last || size == 0) || page > 1 && size == 0 && p.pages >= page {
+		return false, bad
+	}
+	if more || last {
+		return more, nil
+	}
+	return size == 100 || size == p.limit, nil
+}
+
+// Reject shifting page boundaries even when the total count is unchanged.
+func recordID(item any) any {
+	switch v := item.(type) {
+	case pipelineJob:
+		return v.ID
+	case Pipeline:
+		return v.ID
+	case bridge:
+		if v.ID > 0 {
+			return v.ID
+		}
+	case discussion:
+		if v.ID != "" {
+			return v.ID
+		}
+	}
+	return nil
+}
+
 func pages[T any](ctx context.Context, c *Client, g *contract.GitLab, path string) ([]T, error) {
 	sep := "?"
 	if strings.Contains(path, "?") {
 		sep = "&"
 	}
 	var all []T
-	total := -1
+	info := pageInfo{total: -1, pages: -1, limit: -1}
+	seen := map[any]bool{}
 	for page := 1; page <= 100; page++ {
 		var part []T
 		var h http.Header
@@ -53,48 +145,20 @@ func pages[T any](ctx context.Context, c *Client, g *contract.GitLab, path strin
 		if part == nil || len(part) > 100 {
 			return nil, fmt.Errorf("invalid GitLab page")
 		}
-		// A proxy or instance may cap per_page below the requested size.
-		// Advance only on this endpoint, never follow an arbitrary Link URL.
-		incomplete := contract.Fail("ci_transient", "inconsistent GitLab pagination")
-		if raw := h.Get("X-Page"); raw != "" && raw != strconv.Itoa(page) {
-			return nil, incomplete
-		}
-		if raw := h.Get("X-Total"); raw != "" {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n < 0 || total >= 0 && total != n {
-				return nil, incomplete
+		for _, item := range part {
+			if id := recordID(item); id != nil {
+				if seen[id] {
+					return nil, contract.Fail("ci_transient", "repeated GitLab record")
+				}
+				seen[id] = true
 			}
-			total = n
 		}
 		all = append(all, part...)
-		if total >= 0 && len(all) > total {
-			return nil, incomplete
+		more, err := info.more(h, page, len(part), len(all))
+		if err != nil {
+			return nil, err
 		}
-		next := h.Get("X-Next-Page")
-		if next != "" {
-			if next != strconv.Itoa(page+1) || len(part) == 0 || len(all) == total {
-				return nil, incomplete
-			}
-			continue
-		}
-		if len(all) == total {
-			return all, nil
-		}
-		if total >= 0 {
-			if len(part) == 0 || h.Values("X-Next-Page") != nil {
-				return nil, incomplete
-			}
-			continue
-		}
-		limit := 100
-		if raw := h.Get("X-Per-Page"); raw != "" {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n <= 0 || n < len(part) {
-				return nil, incomplete
-			}
-			limit = min(n, limit)
-		}
-		if len(part) < limit || h.Values("X-Next-Page") != nil {
+		if !more {
 			return all, nil
 		}
 	}
