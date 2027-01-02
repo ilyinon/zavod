@@ -15,6 +15,10 @@ import (
 // Select matching owners and their transitive dependencies. No match is
 // ambiguous: ask the operator instead of silently skipping a repository.
 func components(input []contract.Component, text string) ([]contract.Component, error) {
+	return selectComponents(input, text, false)
+}
+
+func selectComponents(input []contract.Component, text string, all bool) ([]contract.Component, error) {
 	if len(input) == 0 || len(input) > 32 {
 		return nil, fmt.Errorf("workspace requires 1..32 components")
 	}
@@ -27,7 +31,7 @@ func components(input []contract.Component, text string) ([]contract.Component, 
 			return nil, fmt.Errorf("invalid component %q, expected unique name, absolute repo/profile, base and responsibility", c.Name)
 		}
 		byName[c.Name] = c
-		selected[c.Name] = len(c.Match) == 0
+		selected[c.Name] = all || len(c.Match) == 0
 		for _, word := range c.Match {
 			word = strings.ToLower(strings.TrimSpace(word))
 			if word == "" {
@@ -85,28 +89,19 @@ func (s *Service) CreateWorkspace(ctx context.Context, in contract.WorkspaceRequ
 	} else if old != nil {
 		return *old, nil
 	}
-	var selectedModel contract.SavedModel
+	var selectedModel *contract.SavedModel
 	if in.SavedModelID != "" {
 		m, err := s.Store.Model(ctx, in.SavedModelID)
 		if err != nil {
 			return contract.Receipt{}, err
 		}
-		selectedModel = m
+		selectedModel = &m
 	}
 	if in.Parallelism < 1 || in.Parallelism > 32 || strings.TrimSpace(in.Key) == "" || (in.Task == "") != (in.Sources != nil) {
 		return contract.Receipt{}, contract.Fail("invalid_input", "workspace requires key, parallelism and exactly one of task_text or sources")
 	}
-	if in.Checks.ReviewByModel == (len(in.Checks.Review) > 0) {
-		return contract.Receipt{}, contract.Fail("invalid_input", "choose exactly one of review or review_by_model")
-	}
-	commands := [][]string{in.Checks.Contracts, in.Checks.Integration}
-	if !in.Checks.ReviewByModel {
-		commands = append(commands, in.Checks.Review)
-	}
-	for _, cmd := range commands {
-		if len(cmd) == 0 || strings.TrimSpace(cmd[0]) == "" {
-			return contract.Receipt{}, contract.Fail("invalid_input", "review, contracts and integration commands are required")
-		}
+	if err := validateWorkspaceChecks(in); err != nil {
+		return contract.Receipt{}, err
 	}
 	var docs []contract.Document
 	search := in.Task
@@ -148,30 +143,9 @@ func (s *Service) CreateWorkspace(ctx context.Context, in contract.WorkspaceRequ
 		}
 	}()
 	for i, c := range selected {
-		data, err := os.ReadFile(c.Profile)
+		p, err := componentProfile(c, in, selectedModel)
 		if err != nil {
 			return contract.Receipt{}, err
-		}
-		var p contract.Profile
-		if err = contract.Decode(data, &p); err != nil {
-			return contract.Receipt{}, err
-		}
-		if in.SavedModelID != "" {
-			if err = selectedModel.Bind(&p); err != nil {
-				return contract.Receipt{}, err
-			}
-		}
-		if p.Sources != nil && contract.Digest(p.Sources) != contract.Digest(in.Sources) {
-			return contract.Receipt{}, fmt.Errorf("%s: configure shared sources in workspace", c.Name)
-		}
-		p.Sources = in.Sources
-		if p.RefreshSources || p.GitHub != nil || in.Publish && (p.GitLab == nil || p.GitLab.SkipCI) {
-			return contract.Receipt{}, fmt.Errorf("%s: workspace needs frozen requirements and GitLab CI for publication", c.Name)
-		}
-		for n, f := range p.ContextFiles {
-			if !filepath.IsAbs(f) {
-				p.ContextFiles[n] = filepath.Join(filepath.Dir(c.Profile), f)
-			}
 		}
 		r, files, err := s.Prepare(ctx, contract.CreateRun{Key: in.Key, Task: in.Task, Repo: c.Repo, Base: c.Base, Documents: docs, Profile: p, Publish: in.Publish})
 		if err != nil {
@@ -192,4 +166,49 @@ func (s *Service) CreateWorkspace(ctx context.Context, in contract.WorkspaceRequ
 		arts = append(arts, files...)
 	}
 	return s.Store.CreateBatch(ctx, b, runs, arts, in.OperationID, digest)
+}
+
+func validateWorkspaceChecks(in contract.WorkspaceRequest) error {
+	if in.Checks.ReviewByModel == (len(in.Checks.Review) > 0) {
+		return contract.Fail("invalid_input", "choose exactly one of review or review_by_model")
+	}
+	commands := [][]string{in.Checks.Contracts, in.Checks.Integration}
+	if !in.Checks.ReviewByModel {
+		commands = append(commands, in.Checks.Review)
+	}
+	for _, cmd := range commands {
+		if len(cmd) == 0 || strings.TrimSpace(cmd[0]) == "" {
+			return contract.Fail("invalid_input", "review, contracts and integration commands are required")
+		}
+	}
+	return nil
+}
+
+func componentProfile(c contract.Component, in contract.WorkspaceRequest, selectedModel *contract.SavedModel) (contract.Profile, error) {
+	data, err := os.ReadFile(c.Profile)
+	if err != nil {
+		return contract.Profile{}, err
+	}
+	var p contract.Profile
+	if err = contract.Decode(data, &p); err != nil {
+		return contract.Profile{}, err
+	}
+	if selectedModel != nil {
+		if err = selectedModel.Bind(&p); err != nil {
+			return contract.Profile{}, err
+		}
+	}
+	if p.Sources != nil && contract.Digest(p.Sources) != contract.Digest(in.Sources) {
+		return contract.Profile{}, fmt.Errorf("%s: configure shared sources in workspace", c.Name)
+	}
+	p.Sources = in.Sources
+	if p.RefreshSources || p.GitHub != nil || in.Publish && (p.GitLab == nil || p.GitLab.SkipCI) {
+		return contract.Profile{}, fmt.Errorf("%s: workspace needs frozen requirements and GitLab CI for publication", c.Name)
+	}
+	for n, f := range p.ContextFiles {
+		if !filepath.IsAbs(f) {
+			p.ContextFiles[n] = filepath.Join(filepath.Dir(c.Profile), f)
+		}
+	}
+	return p, nil
 }

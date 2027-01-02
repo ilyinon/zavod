@@ -483,6 +483,7 @@ type Receipt struct {
 	Action      *Action `json:"action,omitempty"`
 }
 type Event struct {
+	ProjectID     string          `json:"project_id,omitempty"`
 	SchemaVersion int             `json:"schema_version"`
 	Sequence      int64           `json:"sequence"`
 	Type          string          `json:"type"`
@@ -493,9 +494,10 @@ type Event struct {
 	Data          json.RawMessage `json:"data"`
 }
 type Snapshot struct {
-	Sequence int64   `json:"sequence"`
-	Runs     []Run   `json:"runs"`
-	Batches  []Batch `json:"batches"`
+	Tasks    []ProjectTask `json:"tasks,omitempty"`
+	Sequence int64         `json:"sequence"`
+	Runs     []Run         `json:"runs"`
+	Batches  []Batch       `json:"batches"`
 }
 type Batch struct {
 	Workspace   *WorkspaceRun `json:"workspace,omitempty"`

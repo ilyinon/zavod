@@ -19,7 +19,8 @@ import {
   type Event,
   type GraphNode,
   type Job,
-  type Profile,
+  type Project,
+  type ProjectTask,
   type ReviewMode,
   type Run,
   type Snapshot,
@@ -32,6 +33,7 @@ import { History } from "./History";
 import { CurrentStageDetails, describeWork, JobActivity, ReviewJobReport, ReviewProgress, type ReviewRound } from "./WorkDetails";
 import { reviewBeforeStop } from "./reviewFeedback";
 import { ModelPicker, ModelSettings, useModels } from "./ModelSettings";
+import { NewProject, NewTask, Projects } from "./Projects";
 import "./style.css";
 
 const GraphView = lazy(() => import("./GraphView"));
@@ -265,10 +267,28 @@ function ErrorMessage({ error }: { error: unknown }) {
 }
 
 function App() {
+  const [route, setRoute] = useState(location.hash);
+  useEffect(() => {
+    const change = () => setRoute(location.hash);
+    window.addEventListener("hashchange", change);
+    return () => window.removeEventListener("hashchange", change);
+  }, []);
+  const projectID = route.match(/^#project\/([a-f0-9-]{36}|archive)$/)?.[1] ?? "";
+  return <Dashboard key={projectID} projectID={projectID}/>;
+}
+
+function Dashboard({projectID}: {projectID: string}) {
   const cache = useQueryClient();
+  const projects = useQuery({
+    queryKey: ["projects"], queryFn: () => api<Project[]>("/projects"),
+    refetchInterval: projectID ? false : 15000,
+  });
+  const project = projects.data?.find(p => p.id === projectID);
+  const archive = projectID === "archive";
   const snapshot = useQuery({
-    queryKey: ["snapshot"],
-    queryFn: () => api<Snapshot>("/snapshot"),
+    queryKey: ["snapshot", projectID],
+    queryFn: () => api<Snapshot>("/projects/"+projectID+"/snapshot"),
+    enabled: archive || !!project,
   });
   const [selected, setSelected] = useState("");
   const [filter, setFilter] = useState("");
@@ -282,7 +302,20 @@ function App() {
   const [modal, setModal] = useState<string | null>(null);
   const cursor = useRef<number | undefined>(undefined);
   const runs = snapshot.data?.runs ?? [];
-  const run = runs.find((value) => value.id === selected) ?? runs[0];
+  const batches = snapshot.data?.batches ?? [];
+  const tasks = snapshot.data?.tasks ?? [];
+  const runByID = new Map(runs.map(r => [r.id, r]));
+  const batchByID = new Map(batches.map(b => [b.id, b]));
+  const selectedRun = runByID.get(selected);
+  const task = tasks.find(t => t.id === selected || (selectedRun &&
+    (t.run_id === selectedRun.id || (t.batch_id && t.batch_id === selectedRun.batch_id)))) ?? tasks[0];
+  const batchFor = (t: ProjectTask) => t.batch_id ? batchByID.get(t.batch_id) : undefined;
+  const runFor = (t: ProjectTask) => runByID.get(t.run_id ?? batchFor(t)?.run_ids[0] ?? "");
+  const run = selectedRun ?? (archive ? runs[0] : task && runFor(task));
+  const draft = task && !task.run_id && !task.batch_id;
+  useEffect(() => {
+    if (!selected && task) setSelected(task.id);
+  }, [selected, task?.id]);
   useEffect(() => {
     if (!snapshot.data || cursor.current !== undefined) return;
     cursor.current = snapshot.data.sequence;
@@ -320,6 +353,10 @@ function App() {
       (!status || r.status === status) &&
       `${r.key} ${r.repo}`.toLowerCase().includes(filter.toLowerCase()),
   );
+  const filteredTasks = tasks.filter(t => {
+    const state = batchFor(t)?.workspace?.status ?? runFor(t)?.status ?? "draft";
+    return (!status || state === status) && (t.key+" "+(t.task_text ?? "")).toLowerCase().includes(filter.toLowerCase());
+  });
   function selectRun(id: string) {
     setSelected(id);
     setMobileRunsOpen(false);
@@ -342,35 +379,41 @@ function App() {
           </span>
           ReviewLoop
         </div>
-        <span className="header-context">Локальный контроллер</span>
+        <span className="header-context">{project?.name ?? (archive ? "Без проекта" : "Локальный контроллер")}</span>
         <span
-          className={`connection ${connected ? "online" : ""}`}
+          className={`connection ${!projectID ? projects.isSuccess ? "online" : "" : connected ? "online" : ""}`}
           role="status"
         >
-          {connected ? "Подключён" : "Соединение восстанавливается"}
+          {(projectID ? connected : projects.isSuccess) ? "Подключён" : "Подключение…"}
         </span>
         <button className="settings-button" onClick={() => setModal("settings")} aria-label="Настройки моделей">
           <Icon name="settings" /><span>Настройки</span>
         </button>
       </header>
-      <div className="app-body">
-        <aside className="sidebar" aria-label="Запуски">
+      <ErrorMessage error={projects.error}/>
+      {!project && !archive ? <>
+        {projects.isPending ? <p role="status">Загрузка проектов…</p> :
+          <Projects projects={projects.data ?? []} onCreate={() => setModal("project")}/>}
+      </> : <div className="app-body">
+        <aside className="sidebar" aria-label={archive ? "Запуски" : "Задачи"}>
+          <a className="back-projects" href="#projects"><Icon name="layers"/>Все проекты</a>
+          <div className="side-project">{project?.name ?? "Без проекта"}</div>
           <button className="mobile-runs-toggle" aria-expanded={mobileRunsOpen} aria-controls="run-navigation" onClick={() => setMobileRunsOpen(!mobileRunsOpen)}>
-            <Icon name="layers" /> Запуски <span>{runs.length}</span><Icon name="chevron" />
+            {archive ? "Запуски" : "Задачи"} <span>{archive ? runs.length : tasks.length}</span><Icon name="chevron" />
           </button>
           <div id="run-navigation" className={`sidebar-content ${mobileRunsOpen ? "open" : ""}`}>
-          <button className="primary new-run-button" onClick={() => setModal("new")}>
-            <Icon name="plus" /> Новый запуск
-          </button>
+          {project && <button className="primary new-run-button" onClick={() => setModal("task")}>
+            <Icon name="plus" /> Новая задача
+          </button>}
           <label className="sr-only" htmlFor="run-filter">
-            Поиск по ключу и репозиторию
+            Поиск по задачам
           </label>
           <div className="run-search">
             <Icon name="search" />
             <input
               id="run-filter"
               type="search"
-              placeholder="Ключ или репозиторий"
+              placeholder={archive ? "Ключ или репозиторий" : "Ключ или описание"}
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
             />
@@ -384,9 +427,11 @@ function App() {
             onChange={(e) => setStatus(e.target.value)}
           >
             <option value="">Все статусы</option>
+            {!archive && <option value="draft">Черновик</option>}
             {[
-              "running",
-              "queued",
+              ...(project?.mode === "workspace" ?
+                ["building", "validating", "publishing", "releasing", "reopening"] :
+                ["running", "queued"]),
               "attention_required",
               "interrupted",
               "verified_local",
@@ -399,6 +444,22 @@ function App() {
               </option>
             ))}
           </select>
+          {!archive && <>
+            <div className="sidebar-list-heading">Задачи <span>{filteredTasks.length}</span></div>
+            <div className="run-list">
+              {filteredTasks.map(t => {
+                const state = batchFor(t)?.workspace?.status ?? runFor(t)?.status;
+                return <button key={t.id} className={"run-item"+(task?.id === t.id ? " selected" : "")}
+                  aria-current={task?.id === t.id ? "true" : undefined} onClick={() => selectRun(t.id)}>
+                  <span className="run-key">{t.key}</span>
+                  <span className="run-description">{t.task_text || (t.github_issue ? "Issue #"+t.github_issue : "Jira")}</span>
+                  {state ? <Badge status={state}/> : <span className="draft-label">Черновик</span>}
+                </button>;
+              })}
+              {!filteredTasks.length && !!tasks.length && <p className="muted small">Задачи не найдены</p>}
+            </div>
+          </>}
+          {archive && <>
           <div className="sidebar-list-heading">Запуски <span>{filtered.length}</span></div>
           <div className="run-list">
             {filtered.map((r) => (
@@ -430,22 +491,22 @@ function App() {
               ))}
             </section>
           )}
+          </>}
           </div>
         </aside>
         <main className="main">
           <ErrorMessage error={snapshot.error} />
           {snapshot.isPending && <p role="status">Загрузка запусков…</p>}
-          {!snapshot.isPending && !run && (
+          {snapshot.isSuccess && !run && !task && (
             <section className="empty">
-              <h1>Первый запуск</h1>
-              <p className="muted">
-                Укажи репозиторий, задачу и профиль моделей.
-              </p>
-              <button className="primary" onClick={() => setModal("new")}>
-                Создать запуск
-              </button>
+              <h1>{project ? "Пока нет задач" : "Нет запусков без проекта"}</h1>
+              {project && <>
+                <p className="muted">{project.components?.join(" · ") ?? project.repo} {project.base && " · "+project.base}</p>
+                <button className="primary" onClick={() => setModal("task")}>Создать первую задачу</button>
+              </>}
             </section>
           )}
+          {project && draft && <TaskDraft key={task.id} project={project} task={task}/>}
           {run && (
             <>
               {run.member && !sequence && <WorkspacePanel batch={snapshot.data?.batches.find(b => b.id === run.batch_id)} runs={runs} selected={run.id} onSelect={selectRun} />}
@@ -560,28 +621,17 @@ function App() {
             </>
           )}
         </main>
-      </div>
+      </div>}
       {modal && (
         <Modal
-          title={modal === "settings" ? "Настройки моделей" : modal === "new" ? "Новый запуск" : run ? actionName(run, modal) : actionLabels[modal]}
+          title={modal === "settings" ? "Настройки моделей" : modal === "project" ? "Новый проект" :
+            modal === "task" ? "Новая задача" : run ? actionName(run, modal) : actionLabels[modal]}
           onClose={() => setModal(null)}
         >
-          {modal === "settings" ? <ModelSettings/> : modal === "new" ? (
-            <NewRun
-              onCreated={(id) => {
-                selectRun(id);
-                setModal(null);
-              }}
-            />
-          ) : (
-            run && (
-              <ActionForm
-                run={run}
-                action={modal}
-                onDone={() => setModal(null)}
-              />
-            )
-          )}
+          {modal === "settings" ? <ModelSettings/> :
+            modal === "project" ? <NewProject created={id => { setModal(null); location.hash = "project/"+id; }}/> :
+            modal === "task" && project ? <NewTask project={project} created={id => { setFilter(""); setStatus(""); selectRun(id); setModal(null); }}/> :
+            run && <ActionForm run={run} action={modal} onDone={() => setModal(null)}/>}
         </Modal>
       )}
     </div>
@@ -616,8 +666,15 @@ function Modal({
     </dialog>
   );
 }
-function NewRun({onCreated}: {onCreated: (id: string) => void}) {
-  const [mode, change] = useState("local");
+function TaskDraft({project,task}: {project: Project; task:ProjectTask}) {
+  const cache = useQueryClient();
+  const start = useMutation({
+    mutationFn: (fields: FormData) => api("/projects/"+project.id+"/tasks/"+task.id+"/start", {
+      saved_model_id:modelID || undefined, review_mode:fields.get("review_mode") ?? undefined,
+      bugfix:fields.has("bugfix"), publish:fields.has("publish"),
+    }),
+    onSettled: () => cache.invalidateQueries(),
+  });
   const [settings, showSettings] = useState(false);
   const [selected, select] = useState<string>();
   const models = useModels();
@@ -626,138 +683,32 @@ function NewRun({onCreated}: {onCreated: (id: string) => void}) {
   const missing = !!modelID && !entries.some(m => m.id === modelID);
   // A refresh in another tab must not switch the provider of a draft.
   useEffect(() => {
-    if (models.isFetchedAfterMount && models.data && selected === undefined) select(modelID);
-  }, [models.isFetchedAfterMount, models.data, modelID, selected]);
-  return <>
-    <div className="project-modes" role="group" aria-label="Тип проекта">
-      {[["local", "Local", "GitHub или Git"], ["project", "Project", "Jira + GitLab"], ["workspace", "Workspace", "Несколько репозиториев"]].map(([id,title,detail]) =>
-        <button key={id} type="button" aria-pressed={mode === id} onClick={() => change(id)}>
-          <strong>{title}</strong><small>{detail}</small>
-        </button>)}
-    </div>
-    <ModelPicker entries={entries} value={modelID} select={select} configure={() => showSettings(true)}/>
-    <ErrorMessage error={models.error || (missing && "Подключение удалено. Выбери другую модель.")}/>
-    <fieldset className="model-form" disabled={!models.isFetchedAfterMount || missing || !!models.error}>
-      {mode === "workspace" ? <WorkspaceForm modelID={modelID} onCreated={onCreated}/> :
-        <SingleRun key={mode} modelID={modelID} project={mode === "project"} onCreated={onCreated}/>}
-    </fieldset>
+    if (models.isFetchedAfterMount && models.data && selected === undefined && (modelID || project.has_profile)) select(modelID);
+  }, [models.isFetchedAfterMount, models.data, modelID, selected, project.has_profile]);
+  return <section className="task-draft">
+    <span className="draft-label">Черновик</span>
+    <h1>{task.key}</h1>
+    <p className="muted">{project.components?.join(" · ") ?? project.repo} {project.base && " · "+project.base}</p>
+    <p className="draft-text">{task.task_text || (task.github_issue ? "При запуске загрузится GitHub Issue #"+task.github_issue : "При запуске загрузятся требования из Jira.")}</p>
+    <form onSubmit={e=>{e.preventDefault();start.mutate(new FormData(e.currentTarget));}}>
+      <h2>Параметры запуска</h2>
+      <ModelPicker entries={entries} value={modelID} select={select} configure={() => showSettings(true)} allowProfile={project.has_profile}/>
+      <ErrorMessage error={models.error || (missing && "Подключение удалено. Выбери другую модель.")}/>
+      {project.has_profile && modelID && <p className="muted small">Выбранная модель заменит все роли и отключит резервные модели профилей.</p>}
+      {project.mode !== "workspace" && <ReviewModeField/>}
+      {project.regression && <label className="checkbox"><input name="bugfix" type="checkbox"/>Исправление ошибки · начать с регрессионного теста</label>}
+      {project.forge && <label className="checkbox"><input type="checkbox" name="publish"/>
+        Разрешить публикацию {project.mode === "workspace" ? "всех MR" : project.forge === "GitHub" ? "PR" : "MR"} через {project.forge}
+      </label>}
+      <ErrorMessage error={start.error}/>
+      <button type="submit" className="primary" disabled={start.isPending || !models.isFetchedAfterMount || missing || !!models.error || (!modelID && !project.has_profile)}>
+        {start.isPending ? "Запуск…" : "Запустить"}
+      </button>
+    </form>
     {settings && <Modal title="Настройки моделей" onClose={() => showSettings(false)}>
       <ModelSettings onChange={id => { select(id); showSettings(false); }}/>
     </Modal>}
-  </>;
-}
-function SingleRun({ modelID, project, onCreated }: { modelID: string; project: boolean; onCreated: (id: string) => void }) {
-  const cache = useQueryClient();
-  const [profile, setProfile] = useState<Profile | undefined>();
-  const [fromIssue, setIssue] = useState(false);
-  const [fileError, setFileError] = useState("");
-  const [inputError, setInputError] = useState("");
-  const [reading, setReading] = useState(false);
-  const fileInput = useRef<HTMLInputElement>(null);
-  const needsProfile = !modelID || project || fromIssue;
-  const operation = useRef(crypto.randomUUID());
-  const mutation = useMutation({
-    mutationFn: (input: unknown) => api<{ run_id: string }>("/runs", input),
-    onSuccess: async (receipt) => {
-      await cache.invalidateQueries();
-      onCreated(receipt.run_id);
-    },
-  });
-  return (
-    <form
-      onSubmit={(event) => {
-        event.preventDefault();
-        const fields = new FormData(event.currentTarget);
-        if ((needsProfile && !profile) || (project && (!profile?.sources || profile.github)) || (fromIssue && !profile?.github)) {
-          setInputError(!profile ? "Подключи модель или выбери JSON профиля." : project ? "Для Project нужен профиль с источником Jira." : "Для импорта Issue нужен профиль GitHub.");
-          return;
-        }
-        mutation.mutate({
-          operation_id: operation.current,
-          key: fields.get("key"),
-          repo: fields.get("repo"),
-          base: fields.get("base"),
-          task_text: fields.get("task") ?? "",
-          github_issue: fromIssue ? Number(fields.get("issue")) : undefined,
-          import_jira: project,
-          task_source_label: "dashboard",
-          bugfix: fields.get("bugfix") === "on",
-          profile,
-          saved_model_id: modelID || undefined,
-          review_mode: fields.get("review_mode"),
-          publish: fields.get("publish") === "on",
-        });
-      }}
-    >
-      <label>
-        Ключ задачи
-        <input name="key" placeholder="NOVA-142" required maxLength={80} />
-      </label>
-      <label>
-        Репозиторий
-        <input
-          name="repo"
-          placeholder="/absolute/path/to/repository"
-          required
-        />
-      </label>
-      <label>
-        Базовая ветка
-        <input name="base" defaultValue="HEAD" required />
-      </label>
-      {project ? <p className="muted">Описание и документы будут загружены по ключу Jira из источников профиля.</p> : <>
-      <label className="checkbox"><input type="checkbox" checked={fromIssue} onChange={e=>{setIssue(e.target.checked);setInputError("");}}/> Импортировать GitHub Issue</label>
-      {fromIssue ? <label>Номер Issue<input type="number" min={1} required name="issue" /></label> : <label>
-        Задача
-        <textarea
-          name="task"
-          rows={5}
-          required
-          placeholder="Требуемое поведение и критерии проверки"
-        />
-      </label>}</>}
-      {!needsProfile && !profile && <p className="muted">Без профиля проекта завод запустит <code>go test ./...</code> на хосте. Для других проверок загрузи профиль.</p>}
-      <details className="profile-options" open={project || fromIssue || !!profile || !!fileError}>
-        <summary>Профиль проекта{needsProfile ? " · обязателен" : " · проверки и интеграции"}</summary>
-        <label>Файл профиля JSON
-          <input ref={fileInput} type="file" accept=".json,application/json" required={needsProfile} disabled={reading}
-            onChange={async event => {
-              const file = event.target.files?.[0];
-              setInputError("");
-              setReading(true);
-              setProfile(undefined);
-              try {
-                if (file) {
-                  const data = JSON.parse(await file.text());
-                  if (!data || data.schema_version !== 1) throw Error();
-                  setProfile(data);
-                }
-                setFileError("");
-              } catch {
-                setFileError("Проверь JSON профиля и schema_version.");
-              } finally { setReading(false); }
-            }}/>
-        </label>
-        {(profile || fileError) && <button type="button" onClick={() => {
-          if (fileInput.current) fileInput.current.value = "";
-          setProfile(undefined);
-          setFileError("");
-        }}>Убрать профиль</button>}
-        {modelID && <p className="muted">Выбранная модель заменит модели всех ролей и отключит резервные подключения профиля.</p>}
-      </details>
-      <ReviewModeField />
-      <label className="checkbox">
-        <input name="bugfix" type="checkbox" /> Исправление ошибки · начать с регрессионного теста (нужен regression_image)
-      </label>
-      <label className="checkbox">
-        <input name="publish" type="checkbox" disabled={!profile?.github && !profile?.gitlab}/> {!profile?.github && !profile?.gitlab ? "Опубликовать после проверки · добавь GitHub или GitLab в профиль" : profile?.github ? "Разрешить публикацию PR через GitHub" : "Разрешить публикацию MR через GitLab"}
-      </label>
-      <ErrorMessage error={fileError || inputError || mutation.error} />
-      <button type="submit" className="primary" disabled={mutation.isPending || reading || !!fileError || (needsProfile && !profile)}>
-        {mutation.isPending ? "Создание…" : "Запустить"}
-      </button>
-    </form>
-  );
+  </section>;
 }
 function ActionForm({
   run,
@@ -1387,52 +1338,6 @@ function Publication({ run }: { run: Run }) {
     </>
   );
 }
-function WorkspaceForm({modelID, onCreated}: {modelID: string; onCreated: (id: string) => void}) {
-  const [manifest, setManifest] = useState<{key?: string; task_text?: string; sources?: unknown; components?: {name: string}[]}>();
-  const [problem, setProblem] = useState("");
-  const cache = useQueryClient();
-  const operation = useRef(crypto.randomUUID());
-  const create = useMutation({
-    mutationFn: async (data: unknown) => {
-      const receipt = await api<{batch_id: string}>("/workspaces", data);
-      return api<Batch>("/batches/" + receipt.batch_id);
-    },
-    onSuccess: async b => { await cache.invalidateQueries(); onCreated(b.run_ids[0]); },
-  });
-  return <form onSubmit={event => {
-    event.preventDefault();
-    if (!manifest) return;
-    const data = new FormData(event.currentTarget);
-    create.mutate({...manifest, saved_model_id:modelID || undefined, key:data.get("key"), operation_id:operation.current,
-      task_text:manifest.sources ? undefined : data.get("task"), publish:data.has("publish")});
-  }}>
-    {modelID && <p className="muted">Выбранная модель заменит модели и резервные подключения всех компонентов. Проверки останутся из профилей.</p>}
-    <label>Манифест Workspace
-      <input required type="file" accept=".json,application/json" onChange={async e=>{
-        setManifest(undefined);
-        const file=e.target.files?.[0];
-        if(!file) return;
-        try {
-          const input=JSON.parse(await file.text());
-          if (!Array.isArray(input?.components) || !input.components.length ||
-            !input.components.every((c:{name?:string})=>typeof c?.name==="string")) throw Error();
-          setManifest(input); setProblem("");
-        } catch {setProblem("Проверь JSON и список components.");}
-      }}/>
-    </label>
-    <p className="muted">Укажи в JSON абсолютные пути на компьютере контроллера. Общие команды ревью, проверки API и интеграции выполняются на хосте. Используй только доверенный манифест.</p>
-    {manifest && <>
-      <p>{manifest.components?.map(c=>c.name).join(" · ")}</p>
-      <label>Ключ задачи<input required name="key" defaultValue={manifest.key}/></label>
-      {manifest.sources ? <p>Общие требования будут загружены из Jira.</p> :
-        <label>Общая задача<textarea required rows={4} name="task" defaultValue={manifest.task_text}/></label>}
-      <label className="checkbox"><input type="checkbox" name="publish"/> Разрешить публикацию всех MR с обязательным GitLab CI</label>
-    </>}
-    <ErrorMessage error={problem || create.error}/>
-    <button type="submit" className="primary" disabled={!manifest || create.isPending}>Запустить Workspace</button>
-  </form>;
-}
-
 function WorkspacePanel({batch,runs,selected,onSelect}: {batch?:Batch; runs:Run[];selected:string;onSelect:(id:string)=>void}) {
   const [artifact, setArtifact] = useState("");
   const w=batch?.workspace;

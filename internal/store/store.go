@@ -51,6 +51,9 @@ func OpenWithFaults(dir string, hook fault.Hook) (*Store, error) {
 		return nil, fmt.Errorf("неподдерживаемая версия схемы %d: %v", version, err)
 	}
 	err = s.exec(context.Background(), "db.schema", `
+CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, summary BLOB NOT NULL, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS project_tasks(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), operation_id TEXT NOT NULL UNIQUE, data BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS tasks_by_project ON project_tasks(project_id);
 CREATE TABLE IF NOT EXISTS saved_models(id TEXT PRIMARY KEY, data BLOB NOT NULL, active INTEGER NOT NULL DEFAULT 0);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_model ON saved_models(active) WHERE active=1;
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, data BLOB NOT NULL);
@@ -450,14 +453,21 @@ func (s *Store) Artifacts(ctx context.Context, runID string) ([]contract.Artifac
 	return result, rows.Err()
 }
 func (s *Store) Snapshot(ctx context.Context) (contract.Snapshot, error) {
-	return s.snapshot(ctx, false)
+	return s.snapshot(ctx, false, "")
 }
 
 func (s *Store) DashboardSnapshot(ctx context.Context) (contract.Snapshot, error) {
-	return s.snapshot(ctx, true)
+	return s.snapshot(ctx, true, "")
 }
 
-func (s *Store) snapshot(ctx context.Context, includeStoppedReviews bool) (contract.Snapshot, error) {
+func (s *Store) ProjectSnapshot(ctx context.Context, id string) (contract.Snapshot, error) {
+	if id != "archive" && !contract.ValidID(id) {
+		return contract.Snapshot{}, contract.Fail("invalid_input", "Неверный ID проекта.")
+	}
+	return s.snapshot(ctx, true, id)
+}
+
+func (s *Store) snapshot(ctx context.Context, includeStoppedReviews bool, projectID string) (contract.Snapshot, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return contract.Snapshot{}, err
@@ -467,8 +477,29 @@ func (s *Store) snapshot(ctx context.Context, includeStoppedReviews bool) (contr
 	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(sequence),0) FROM events").Scan(&result.Sequence); err != nil {
 		return result, err
 	}
+	var scope map[string][]string
+	if projectID != "" {
+		scope, err = projectScope(ctx, tx, projectID, &result)
+		if err != nil {
+			return result, err
+		}
+	}
 	for table, dest := range map[string]any{"runs": &result.Runs, "batches": &result.Batches} {
-		rows, err := tx.QueryContext(ctx, "SELECT data FROM "+table+" ORDER BY rowid DESC")
+		query := "SELECT data FROM " + table
+		var args []any
+		if scope != nil {
+			op := " IN "
+			if projectID == "archive" {
+				op = " NOT IN "
+			}
+			ids, err := json.Marshal(scope[table])
+			if err != nil {
+				return result, err
+			}
+			query += " WHERE id" + op + "(SELECT value FROM json_each(?))"
+			args = append(args, string(ids))
+		}
+		rows, err := tx.QueryContext(ctx, query+" ORDER BY rowid DESC", args...)
 		if err != nil {
 			return result, err
 		}
@@ -572,7 +603,9 @@ func (s *Store) Events(ctx context.Context, after int64, scope string, limit int
 		if err = rows.Scan(&e.Sequence, &scopeID, &e.Revision, &e.Type, &e.OccurredAt, &e.Data); err != nil {
 			return nil, err
 		}
-		if strings.HasPrefix(e.Type, "batch.") {
+		if strings.HasPrefix(e.Type, "project.") {
+			e.ProjectID = strings.TrimPrefix(scopeID, "project:")
+		} else if strings.HasPrefix(e.Type, "batch.") {
 			e.BatchID = scopeID
 		} else {
 			e.RunID = scopeID
