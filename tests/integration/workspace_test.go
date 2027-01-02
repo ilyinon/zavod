@@ -143,6 +143,9 @@ func TestWorkspaceRejectsContractMismatch(t *testing.T) {
 
 // Two independent Git HTTP remotes, each with its own pipeline.
 type workspaceRemote struct {
+	readNote, finalJobs, changedTarget, retriedJob atomic.Bool
+	onFinalJobs                                    func()
+
 	duringFinalJobs, emptyNext                                atomic.Bool
 	drift, duringCI, afterReady, shortPage, linkPage, regress atomic.Bool
 	readyWrites, secondPage                                   atomic.Int32
@@ -197,6 +200,10 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 		case path == "/projects/42":
 			fmt.Fprintf(w, `{"id":42,"http_url_to_repo":"%s/project.git"}`, origin)
 		case strings.HasPrefix(path, "/projects/42/repository/branches/"):
+			if state.changedTarget.Load() && strings.HasSuffix(path, "/main") {
+				fmt.Fprint(w, `{"commit":{"id":"2222222222222222222222222222222222222222"}}`)
+				return
+			}
 			sha, err := workspace.Git(ctx, remote, "rev-parse", "--verify", "refs/heads/"+strings.TrimPrefix(path, "/projects/42/repository/branches/"))
 			if err != nil {
 				w.WriteHeader(404)
@@ -294,6 +301,7 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 			if created := state.trustedAt.Load(); created != nil {
 				fmt.Fprintf(w, `[{"id":"api-comment","notes":[{"id":45,"author":{"id":17},"created_at":%q,"body":"fix validation of empty requests"}]}]`, created.UTC().Format(time.RFC3339Nano))
 			} else if state.comment.Load() {
+				state.readNote.Store(true)
 				// Existing comments do not retarget themselves after a push.
 				if commentSHA == "" {
 					commentSHA = mr.SHA
@@ -314,6 +322,13 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 		case path == "/projects/42/pipelines/1":
 			_ = enc.Encode(pipeline)
 		case path == "/projects/42/pipelines/1/jobs":
+			if readyDiscussion && !state.finalJobs.Swap(true) && state.onFinalJobs != nil {
+				state.onFinalJobs()
+			}
+			if state.retriedJob.Load() {
+				fmt.Fprint(w, `[{"id":9,"name":"unit","status":"success","pipeline":{"id":1}}]`)
+				return
+			}
 			if readyDiscussion && state.duringFinalJobs.Load() {
 				state.comment.Store(true)
 			}
