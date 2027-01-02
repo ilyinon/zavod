@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -252,29 +254,67 @@ func (s *Service) coordinate(ctx context.Context, id string) error {
 // compensation on another. Only a previously delivered peer may be frozen.
 func (s *Service) reconcilePeers(ctx context.Context, b contract.Batch, runs []contract.Run) (bool, error) {
 	pending := false
+	var closed []string
 	var failures []error
 	for _, r := range runs {
 		if r.Publication == nil || !r.Publication.ReadyPending {
 			continue
 		}
 		pending = true
+		if b.Workspace.ClosedMRs[r.Member.Name] {
+			continue
+		}
 		if err := s.reconcilePeer(ctx, b, r); err != nil {
+			if errors.Is(err, errClosedMR) {
+				closed = append(closed, r.Member.Name)
+				continue
+			}
 			failures = append(failures, fmt.Errorf("%s: %w", r.Member.Name, err))
+		}
+	}
+	// Other peers may have committed their Draft readbacks. Keep their
+	// revisions and every pending intent while parking the closed MRs.
+	if len(closed) > 0 {
+		fresh, peers, err := s.Store.Workspace(ctx, b.ID)
+		if err != nil {
+			return true, err
+		}
+		if fresh.Revision != b.Revision {
+			return true, contract.Fail("revision_conflict", "workspace changed during recovery")
+		}
+		w := fresh.Workspace
+		if w.ClosedMRs == nil {
+			w.ClosedMRs = map[string]bool{}
+		}
+		for _, name := range closed {
+			w.ClosedMRs[name] = true
+		}
+		fresh.Paused = true
+		w.Status = "attention_required"
+		w.Message = "Откройте закрытые без слияния MR и продолжите Workspace. Компоненты — " + strings.Join(slices.Sorted(maps.Keys(w.ClosedMRs)), ", ")
+		if err := s.Store.SaveWorkspace(ctx, fresh, peers); err != nil {
+			return true, err
 		}
 	}
 	return pending, errors.Join(failures...)
 }
 
+var errClosedMR = errors.New("MR closed without merge")
+
 func (s *Service) reconcilePeer(ctx context.Context, b contract.Batch, r contract.Run) error {
 	// A cancellation may win the race with the first merge readback.
 	// Classify the suspended peer without resuming any work.
-	suspended := b.Workspace.Status == "cancelled" && b.Workspace.SuspendedStatus == "reopening" && r.Status == "cancelled" && r.Member.Suspended != nil && r.Member.Suspended.Status == "workspace_local"
-	if suspended || b.Workspace.Status == "reopening" && r.Status == "workspace_local" {
+	suspended := b.Workspace.Status == "cancelled" && (b.Workspace.SuspendedStatus == "reopening" || len(b.Workspace.ClosedMRs) > 0) && r.Status == "cancelled" && r.Member.Suspended != nil && r.Member.Suspended.Status == "workspace_local"
+	reopening := b.Workspace.Status == "reopening" || len(b.Workspace.ClosedMRs) > 0
+	if suspended || reopening && b.Workspace.Status != "cancelled" {
 		mr, err := s.Engine.Publication.CheckMerge(ctx, r)
 		if err != nil {
 			return err
 		}
-		if mr.State == "merged" {
+		if mr.State == "closed" && !suspended {
+			return errClosedMR
+		}
+		if mr.State == "merged" && (suspended || r.Status == "workspace_local") {
 			return s.Store.Update(ctx, r.ID, func(cur *contract.Run) error {
 				if cur.Revision != r.Revision || cur.Publication.DeliveredAt == "" {
 					return contract.Fail("evidence_stale", "previous delivery changed")

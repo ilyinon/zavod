@@ -129,7 +129,42 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 		if strings.Contains(string(prompt), "fixture_incompatible") && string(third) != "done\n\n" {
 			blockers = append(blockers, map[string]any{"description": "incompatible API", "components": []string{"api", "web"}})
 		}
-		result = map[string]any{"target_version": target, "assessment": "checked consumer and producer", "components": citations, "blockers": blockers, "resolutions": []any{}}
+		resolutions := []any{}
+		text := string(prompt)
+		if strings.Contains(text, "fixture_recurrence") {
+			_, after, _ := strings.Cut(text, "Open blockers: ")
+			line, _, _ := strings.Cut(after, "\n")
+			var open map[string]any
+			if err := json.Unmarshal([]byte(line), &open); err != nil {
+				panic(err)
+			}
+			switch {
+			case strings.Contains(text, "fixture_restore_original"):
+			// Deliberately miss the regression. The ledger must still catch it.
+			case strings.Contains(text, "fixture_postreview"):
+				for id := range open {
+					resolutions = append(resolutions, map[string]any{"id": id, "component": "api", "evidence": "second line restored"})
+				}
+			default:
+				blockers = append(blockers, map[string]any{"description": "missing second line", "components": []string{"api"}})
+			}
+		}
+		if strings.Contains(text, "fixture_dirty_joint") || strings.Contains(text, "fixture_invalid_joint") {
+			marker, err := os.OpenFile(filepath.Join(filepath.Dir(output), "joint-fault"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err == nil {
+				marker.Close()
+				if strings.Contains(text, "fixture_dirty_joint") {
+					if err := os.WriteFile(filepath.Join(root, "api", "implemented.txt"), []byte("mutated"), 0644); err != nil {
+						panic(err)
+					}
+				} else {
+					citations = []any{}
+				}
+			} else if !os.IsExist(err) {
+				panic(err)
+			}
+		}
+		result = map[string]any{"target_version": target, "assessment": "checked consumer and producer", "components": citations, "blockers": blockers, "resolutions": resolutions}
 	case "planner":
 		plan := "Добавить implemented.txt и проверить его содержимое."
 		if strings.Contains(string(prompt), "fixture_plan_path") {
@@ -172,7 +207,7 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 		} else if err = os.WriteFile(filepath.Join(root, "implemented.txt"), []byte("done\n"), 0644); err != nil {
 			panic(err)
 		}
-		if strings.Contains(string(prompt), "fixture_postreview") {
+		if strings.Contains(string(prompt), "fixture_postreview") && !strings.Contains(string(prompt), "fixture_restore_original") {
 			if err = os.WriteFile(filepath.Join(root, "implemented.txt"), []byte("done\n\n"), 0644); err != nil {
 				panic(err)
 			}

@@ -393,7 +393,11 @@ func (s *Service) action(ctx context.Context, id string, a contract.Action, auto
 			if err := s.extendBudgets(ctx, tx, r, a); err != nil {
 				return err
 			}
-			r.Status = "queued"
+			// The joint reviewer belongs to the coordinator. Extending its
+			// budget must not dispatch the lead as a standalone worker.
+			if r.Status != "workspace_local" && r.Status != "workspace_ci" {
+				r.Status = "queued"
+			}
 			r.Stop = nil
 		case "publish":
 			if err := r.Profile.Validate(true); err != nil {
@@ -552,7 +556,7 @@ func (s *Service) extendBudgets(ctx context.Context, tx *sql.Tx, r *contract.Run
 		budget.Limit += extension.Add
 		r.Budgets[extension.Budget] = budget
 	}
-	if bulk && (r.Stop == nil || !seen[[2]string{r.Stop.Budget, r.Stop.JobID}]) {
+	if (bulk || r.Status == "workspace_local" || r.Status == "workspace_ci") && (r.Stop == nil || !seen[[2]string{r.Stop.Budget, r.Stop.JobID}]) {
 		return contract.Fail("invalid_input", "увеличьте лимит, который остановил запуск")
 	}
 	return nil

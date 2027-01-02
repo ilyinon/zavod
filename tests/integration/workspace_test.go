@@ -143,9 +143,9 @@ func TestWorkspaceRejectsContractMismatch(t *testing.T) {
 
 // Two independent Git HTTP remotes, each with its own pipeline.
 type workspaceRemote struct {
-	deny, draft, denyDraft, merged, comment atomic.Bool
-	restores, writesAfterMerge, pushes      atomic.Int32
-	trustedAt                               atomic.Pointer[time.Time]
+	deny, draft, denyDraft, merged, closed, comment atomic.Bool
+	restores, writesAfterMerge, pushes              atomic.Int32
+	trustedAt                                       atomic.Pointer[time.Time]
 }
 
 func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) string {
@@ -224,6 +224,15 @@ func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) strin
 			mr.MergeStatus = "draft_status"
 			_ = enc.Encode(mr)
 		case path == "/projects/42/merge_requests/7":
+			if state.closed.Load() {
+				if r.Method != "GET" {
+					t.Error("write to closed MR")
+				}
+				closed := mr
+				closed.State = "closed"
+				_ = enc.Encode(closed)
+				return
+			}
 			if r.Method == "PUT" {
 				var info struct{ Title string }
 				_ = json.NewDecoder(r.Body).Decode(&info)

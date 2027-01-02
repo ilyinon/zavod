@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -14,12 +15,21 @@ import (
 
 func TestGitHubActionsEvidence(t *testing.T) {
 	for _, tc := range []struct{ scenario, want string }{
-		{"success", "passed"}, {"failure", "code_failure"}, {"other_repo", "pending"}, {"other_pr", "pending"}, {"wrong_base", "pending"}, {"old_target", "pending"}, {"unbound", "pending"}, {"old_sha", "error"}, {"duplicate", "ambiguous"}, {"rerun", "pending"}, {"skipped", "pending"},
+		{"waiting", "pending"}, {"arrived", "ambiguous"}, {"pinned", "passed"}, {"missing_scope", "pending"},
+		{"partial_runs", "pending"}, {"partial_jobs", "pending"},
+		{"success", "passed"}, {"failure", "code_failure"}, {"other_repo", "pending"}, {"other_pr", "pending"}, {"wrong_base", "pending"}, {"old_target", "pending"}, {"unbound", "pending"},
+		{"old_sha", "error"}, {"duplicate", "ambiguous"}, {"rerun", "pending"}, {"skipped", "pending"},
 	} {
 		t.Run(tc.scenario, func(t *testing.T) {
 			c, r, db, _ := fixtureClient(t, false)
 			r.Profile.GitLab = nil
 			r.Profile.GitHub = &contract.GitHub{Repository: "owner/test", TargetBranch: "main", AuthEnv: "AUDIT_GITLAB_TOKEN", RequiredJobs: []string{"unit"}}
+			if tc.scenario == "pinned" {
+				r.Profile.GitHub.WorkflowIDs = map[string]int{"unit": 42}
+			}
+			if tc.scenario == "missing_scope" {
+				r.Profile.GitHub.WorkflowIDs = map[string]int{"unit": 43}
+			}
 			c.HTTP.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
 				repo := "owner/test"
 				if tc.scenario == "other_repo" {
@@ -55,14 +65,38 @@ func TestGitHubActionsEvidence(t *testing.T) {
 				}
 				jobs := []any{job}
 				if tc.scenario == "duplicate" {
-					jobs = append(jobs, job)
+					copyJob := maps.Clone(job)
+					copyJob["id"] = 24
+					jobs = append(jobs, copyJob)
 				}
 				var data []byte
 				switch req.URL.Path {
 				case "/repos/owner/test/actions/runs":
-					data, _ = json.Marshal(map[string]any{"total_count": 1, "workflow_runs": []any{run}})
-				case "/repos/owner/test/actions/runs/22/jobs":
+					runs := []any{run}
+					switch tc.scenario {
+					case "waiting", "arrived", "pinned":
+						other := maps.Clone(run)
+						other["workflow_id"], other["id"], other["status"], other["conclusion"] = 43, 25, "queued", nil
+						runs = append(runs, other)
+					}
+					total := len(runs)
+					if tc.scenario == "partial_runs" {
+						total++
+					}
+					data, _ = json.Marshal(map[string]any{"total_count": total, "workflow_runs": runs})
+				case "/repos/owner/test/actions/runs/25/jobs":
+					jobs = []any{}
+					if tc.scenario == "arrived" {
+						job["run_id"], job["id"], job["status"], job["conclusion"] = 25, 26, "queued", nil
+						jobs = []any{job}
+					}
 					data, _ = json.Marshal(map[string]any{"total_count": len(jobs), "jobs": jobs})
+				case "/repos/owner/test/actions/runs/22/jobs":
+					total := len(jobs)
+					if tc.scenario == "partial_jobs" {
+						total++
+					}
+					data, _ = json.Marshal(map[string]any{"total_count": total, "jobs": jobs})
 				default:
 					t.Fatal(req.URL)
 				}

@@ -42,7 +42,7 @@ func TestWorkspaceBlockerResolution(t *testing.T) {
 	fixed := commit()
 	open := map[string]jointBlocker{}
 	before := fmt.Sprintf(`{"components":[{"name":"api","candidate":%q},{"name":"web","candidate":"original"}],"blockers":[{"description":"missing field","components":["api"]},"legacy issue"]}`, old)
-	if err := applyReview(ctx, "", open, "first", []byte(before)); err != nil {
+	if err := applyReview(ctx, "", open, nil, "first", []byte(before)); err != nil {
 		t.Fatal(err)
 	}
 	if len(open) != 2 || len(open["first/1"].Candidates) != 2 {
@@ -61,7 +61,7 @@ func TestWorkspaceBlockerResolution(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			current := maps.Clone(open)
 			result := fmt.Sprintf(`{"components":[{"name":%q,"candidate":%q,"path":%q}],"resolutions":[{"id":"first/0","component":%q,"evidence":%q}]}`, tc.component, tc.sha, tc.path, tc.component, tc.evidence)
-			err := applyReview(ctx, root, current, "second", []byte(result))
+			err := applyReview(ctx, root, current, nil, "second", []byte(result))
 			_, remains := current["first/0"]
 			if (err == nil) != tc.ok || remains == tc.ok || current["first/1"].Description != "legacy issue" {
 				t.Fatal(err, current)

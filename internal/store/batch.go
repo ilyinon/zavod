@@ -83,7 +83,10 @@ func (s *Store) ApplyBatch(ctx context.Context, id string, a contract.Action) (c
 			if err != nil {
 				return contract.Receipt{}, err
 			}
-			if r.Publication != nil && r.Publication.ReadyPending {
+			if r.Member != nil && r.Stop != nil && r.Stop.Category == "budget_exhausted" && (r.Status == "workspace_local" || r.Status == "workspace_ci") {
+				return contract.Receipt{}, contract.Fail("invalid_transition", "extend the workspace review budget before resuming")
+			}
+			if r.Publication != nil && r.Publication.ReadyPending && (r.Member == nil || !b.Workspace.ClosedMRs[r.Member.Name]) {
 				return contract.Receipt{}, contract.Fail("invalid_transition", "finish Draft recovery before resuming workspace")
 			}
 		}
@@ -91,6 +94,11 @@ func (s *Store) ApplyBatch(ctx context.Context, id string, a contract.Action) (c
 	b.Paused = a.Action == "pause"
 	if !b.Paused && b.Workspace != nil && b.Workspace.Status == "attention_required" {
 		b.Workspace.Status = "building"
+		// Recheck identity and restore Draft before the queue can dispatch.
+		if len(b.Workspace.ClosedMRs) > 0 {
+			b.Workspace.Status = "reopening"
+			b.Workspace.ClosedMRs = nil
+		}
 		b.Workspace.Message = ""
 	}
 	b.Revision++
