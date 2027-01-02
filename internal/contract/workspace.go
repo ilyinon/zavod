@@ -28,20 +28,28 @@ type WorkspaceChecks struct {
 	Integration   []string `json:"integration"`
 }
 type WorkspaceRun struct {
-	BlockedSets map[string]string `json:"blocked_sets,omitempty"`
-	Key         string            `json:"key"`
-	Plan        string            `json:"plan"`
-	Status      string            `json:"status"`
-	Checks      WorkspaceChecks   `json:"checks"`
-	Evidence    []string          `json:"artifacts,omitempty"`
-	Verified    string            `json:"verified_set,omitempty"`
-	Message     string            `json:"message,omitempty"`
+	SuspendedStatus string            `json:"suspended_status,omitempty"`
+	BlockedSets     map[string]string `json:"blocked_sets,omitempty"`
+	Key             string            `json:"key"`
+	Plan            string            `json:"plan"`
+	Status          string            `json:"status"`
+	Checks          WorkspaceChecks   `json:"checks"`
+	Evidence        []string          `json:"artifacts,omitempty"`
+	Verified        string            `json:"verified_set,omitempty"`
+	Message         string            `json:"message,omitempty"`
 }
+type WorkspaceSuspension struct {
+	Status string `json:"status"`
+	Stop   *Stop  `json:"stop,omitempty"`
+}
+
 type Member struct {
-	Name     string   `json:"name"`
-	Depends  []string `json:"depends_on,omitempty"`
-	Lead     bool     `json:"lead,omitempty"`
-	Approved string   `json:"approved,omitempty"`
-	Plan     string   `json:"plan"`
-	Upstream string   `json:"upstream,omitempty"`
+	Suspended *WorkspaceSuspension `json:"suspended,omitempty"`
+	Merged    bool                 `json:"merged,omitempty"`
+	Name      string               `json:"name"`
+	Depends   []string             `json:"depends_on,omitempty"`
+	Lead      bool                 `json:"lead,omitempty"`
+	Approved  string               `json:"approved,omitempty"`
+	Plan      string               `json:"plan"`
+	Upstream  string               `json:"upstream,omitempty"`
 }

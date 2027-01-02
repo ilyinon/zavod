@@ -8,7 +8,7 @@ import (
 )
 
 func (s *Store) WorkspaceIDs(ctx context.Context) ([]string, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id FROM batches WHERE json_extract(CAST(data AS TEXT),'$.workspace.status') NOT IN ('delivered','verified_local')`)
+	rows, err := s.DB.QueryContext(ctx, `SELECT id FROM batches WHERE json_extract(CAST(data AS TEXT),'$.workspace.status') NOT IN ('delivered','verified_local','cancelled') ORDER BY rowid`)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +105,67 @@ func (s *Store) SaveWorkspace(ctx context.Context, b contract.Batch, runs []cont
 	return s.Fault.Do("db.workspace", tx.Commit)
 }
 
+// Cancel or resume a dependency graph atomically. Retain stopped gates
+// (including human approval) and never dispatch previously blocked nodes.
+func changeWorkspaceState(ctx context.Context, tx *sql.Tx, r *contract.Run, action string, prior contract.WorkspaceSuspension) error {
+	b, err := readBatch(ctx, tx, r.BatchID)
+	if err != nil {
+		return err
+	}
+	w := b.Workspace
+	if action == "cancel" {
+		w.SuspendedStatus = w.Status
+		w.Status = "cancelled"
+	} else {
+		if w.Status != "cancelled" || w.SuspendedStatus == "" {
+			return contract.Fail("invalid_transition", "workspace is not suspended")
+		}
+		w.Status = w.SuspendedStatus
+		w.SuspendedStatus = ""
+		if err := checkRunIssue(ctx, tx, r); err != nil {
+			return err
+		}
+	}
+	for _, id := range b.RunIDs {
+		member := r
+		previous := prior
+		if id != r.ID {
+			peer, err := readRun(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			member = &peer
+			previous = contract.WorkspaceSuspension{Status: peer.Status, Stop: peer.Stop}
+		}
+		if action == "cancel" {
+			member.Member.Suspended = &previous
+			member.Status = "cancelled"
+			member.Stop = r.Stop
+			member.NextPoll = 0
+			if member.Publication != nil && !member.Member.Merged {
+				member.Publication.Ready = false
+			}
+		} else {
+			old := member.Member.Suspended
+			if old == nil || member.Publication != nil && member.Publication.ReadyPending {
+				return contract.Fail("invalid_transition", "finish Draft recovery before resuming workspace")
+			}
+			member.Status, member.Stop = old.Status, old.Stop
+			member.Member.Suspended = nil
+			if member.Status == "running" {
+				member.Status = "queued"
+			}
+			member.CIDeadline = 0
+		}
+		if id != r.ID {
+			if err = writeRun(ctx, tx, member, "workspace.changed"); err != nil {
+				return err
+			}
+		}
+	}
+	return writeWorkspace(ctx, tx, b)
+}
+
 // A new repair round invalidates the aggregate and returns its peers to
 // the joint review barrier before any further delivery can be recorded.
 func reopenWorkspace(ctx context.Context, tx *sql.Tx, r *contract.Run) error {
@@ -129,10 +190,16 @@ func reopenWorkspace(ctx context.Context, tx *sql.Tx, r *contract.Run) error {
 			member.Status = "workspace_local"
 			member.Phase = "publish"
 		}
-		member.Member.Approved = ""
-		delete(member.Gates, "publication")
-		member.Publication.Ready = false
-		member.Publication.ReadyPending = true
+		if member.Member.Merged {
+			member.Status = "workspace_ci"
+			member.Phase = "verify_delivery"
+		} else {
+			member.Member.Approved = ""
+			// Preserve the delivery receipt until the coordinator checks
+			// whether the peer has already merged.
+			member.Publication.Ready = false
+			member.Publication.ReadyPending = true
+		}
 		if id != r.ID {
 			if err := writeRun(ctx, tx, member, "workspace.changed"); err != nil {
 				return err

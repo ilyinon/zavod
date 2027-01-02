@@ -322,8 +322,14 @@ func (s *Store) Apply(ctx context.Context, id string, action contract.Action, fn
 	if r.Revision != action.ExpectedRevision {
 		return contract.Receipt{}, &contract.Error{Code: "revision_conflict", Message: "состояние изменилось, перечитайте запуск", Details: r}
 	}
+	previousState := contract.WorkspaceSuspension{Status: r.Status, Stop: r.Stop}
 	if err = fn(&r, tx); err != nil {
 		return contract.Receipt{}, err
+	}
+	if r.Member != nil && (action.Action == "cancel" || action.Action == "resume" && r.Member.Suspended != nil) {
+		if err = changeWorkspaceState(ctx, tx, &r, action.Action, previousState); err != nil {
+			return contract.Receipt{}, err
+		}
 	}
 	if r.Member != nil && action.Action == "feedback" && r.Status == "queued" {
 		if err = reopenWorkspace(ctx, tx, &r); err != nil {

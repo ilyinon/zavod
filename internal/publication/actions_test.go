@@ -14,7 +14,7 @@ import (
 
 func TestGitHubActionsEvidence(t *testing.T) {
 	for _, tc := range []struct{ scenario, want string }{
-		{"success", "passed"}, {"failure", "code_failure"}, {"other_repo", "pending"}, {"old_sha", "error"}, {"duplicate", "ambiguous"}, {"rerun", "pending"}, {"skipped", "pending"},
+		{"success", "passed"}, {"failure", "code_failure"}, {"other_repo", "pending"}, {"other_pr", "pending"}, {"wrong_base", "pending"}, {"old_target", "pending"}, {"unbound", "pending"}, {"old_sha", "error"}, {"duplicate", "ambiguous"}, {"rerun", "pending"}, {"skipped", "pending"},
 	} {
 		t.Run(tc.scenario, func(t *testing.T) {
 			c, r, db, _ := fixtureClient(t, false)
@@ -26,6 +26,18 @@ func TestGitHubActionsEvidence(t *testing.T) {
 					repo = "other/test"
 				}
 				run := map[string]any{"workflow_id": 42, "id": 22, "head_repository": map[string]string{"full_name": repo}, "head_sha": r.CandidateSHA, "head_branch": r.Branch, "event": "pull_request", "status": "completed", "conclusion": "success"}
+				pr := map[string]any{"number": r.Publication.MRIID, "head": map[string]string{"sha": r.CandidateSHA, "ref": r.Branch}, "base": map[string]string{"sha": r.Publication.TargetSHA, "ref": "main"}}
+				switch tc.scenario {
+				case "other_pr":
+					pr["number"] = 99
+				case "wrong_base":
+					pr["base"].(map[string]string)["ref"] = "release"
+				case "old_target":
+					pr["base"].(map[string]string)["sha"] = "stale"
+				}
+				if tc.scenario != "unbound" {
+					run["pull_requests"] = []any{pr}
+				}
 				if tc.scenario == "rerun" {
 					run["status"] = "queued"
 				}

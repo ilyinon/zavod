@@ -33,7 +33,7 @@ export type Decision = {
 export type ReviewMode = "strict" | "standard";
 export type Run = {
   batch_id?: string;
-  member?: {name: string; depends_on?: string[]};
+  member?: {name: string; depends_on?: string[]; merged?: boolean};
   review_notes?: { note_id: number; text: string; suggestion?: boolean; pending?: boolean; category?: string; head_sha: string }[];
   id: string;
   key: string;

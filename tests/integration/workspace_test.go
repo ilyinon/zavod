@@ -43,6 +43,10 @@ func newWorkspace(t *testing.T) contract.WorkspaceRequest {
 	}, Checks: contract.WorkspaceChecks{Review: []string{"git", "-C", "api", "log", "-1"}, Contracts: []string{"cmp", "api/implemented.txt", "web/implemented.txt"}, Integration: []string{"test", "-s", "workspace.json"}}}
 }
 func startWorkspace(t *testing.T, ctx context.Context, in contract.WorkspaceRequest) (*store.Store, string) {
+	svc, id := startGroup(t, ctx, in)
+	return svc.Store, id
+}
+func startGroup(t *testing.T, ctx context.Context, in contract.WorkspaceRequest) (*control.Service, string) {
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +63,7 @@ func startWorkspace(t *testing.T, ctx context.Context, in contract.WorkspaceRequ
 	done := make(chan struct{})
 	go func() { defer close(done); svc.Loop() }()
 	t.Cleanup(func() { svc.Shutdown(); <-done; db.Close() })
-	return db, result.BatchID
+	return svc, result.BatchID
 }
 func awaitGroup(t *testing.T, ctx context.Context, db *store.Store, id string, desired string) (contract.Batch, []contract.Run) {
 	t.Helper()
@@ -82,9 +86,7 @@ func awaitGroup(t *testing.T, ctx context.Context, db *store.Store, id string, d
 		time.Sleep(80 * time.Millisecond)
 	}
 }
-func TestWorkspaceLocal(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-	defer cancel()
+func jiraGroup(t *testing.T) contract.WorkspaceRequest {
 	in := newWorkspace(t)
 	in.Checks.Review = nil
 	in.Checks.ReviewByModel = true
@@ -106,7 +108,12 @@ func TestWorkspaceLocal(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
-	db, id := startWorkspace(t, ctx, in)
+	return in
+}
+func TestWorkspaceLocal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	db, id := startWorkspace(t, ctx, jiraGroup(t))
 	b, r := awaitGroup(t, ctx, db, id, "verified_local")
 	if len(r) != 2 || r[0].Member.Name != "api" || !strings.Contains(r[1].Member.Upstream, r[0].CandidateSHA) || len(b.Workspace.Evidence) != 3 {
 		t.Fatalf("unexpected plan %+v", b)
@@ -135,7 +142,12 @@ func TestWorkspaceRejectsContractMismatch(t *testing.T) {
 }
 
 // Two independent Git HTTP remotes, each with its own pipeline.
-func fixtureProject(t *testing.T, checkout string, deny *atomic.Bool, draft *atomic.Bool) string {
+type workspaceRemote struct {
+	deny, draft, denyDraft, merged, comment atomic.Bool
+	restores, writesAfterMerge              atomic.Int32
+}
+
+func fixtureProject(t *testing.T, checkout string, state *workspaceRemote) string {
 	ctx := context.Background()
 	root := t.TempDir()
 	remote := filepath.Join(root, "project.git")
@@ -154,6 +166,9 @@ func fixtureProject(t *testing.T, checkout string, deny *atomic.Bool, draft *ato
 	var recalculating bool
 	var origin string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if state.merged.Load() && r.Method != "GET" {
+			state.writesAfterMerge.Add(1)
+		}
 		if strings.HasPrefix(r.URL.Path, "/project.git") {
 			gitHandler.ServeHTTP(w, r)
 			return
@@ -162,6 +177,11 @@ func fixtureProject(t *testing.T, checkout string, deny *atomic.Bool, draft *ato
 		defer mu.Unlock()
 		enc := json.NewEncoder(w)
 		path := strings.TrimPrefix(r.URL.Path, "/api/v4")
+		if mr.Source != "" {
+			if sha, err := workspace.Git(ctx, remote, "rev-parse", "refs/heads/"+mr.Source); err == nil {
+				mr.SHA = sha
+			}
+		}
 		pipeline := publication.Pipeline{ID: 1, SHA: mr.SHA, Ref: mr.Source, Status: "success", Source: "push"}
 		switch {
 		case path == "/user":
@@ -196,25 +216,38 @@ func fixtureProject(t *testing.T, checkout string, deny *atomic.Bool, draft *ato
 			mr.URL = origin + "/mr/7"
 			mr.SHA, _ = workspace.Git(ctx, remote, "rev-parse", "refs/heads/"+mr.Source)
 			mr.Draft = true
-			draft.Store(true)
+			state.draft.Store(true)
 			mr.MergeStatus = "draft_status"
 			_ = enc.Encode(mr)
 		case path == "/projects/42/merge_requests/7":
 			if r.Method == "PUT" {
 				var info struct{ Title string }
 				_ = json.NewDecoder(r.Body).Decode(&info)
-				if deny.Load() && !strings.HasPrefix(info.Title, "Draft:") {
+				if strings.HasPrefix(info.Title, "Draft:") {
+					state.restores.Add(1)
+					if state.denyDraft.Load() {
+						w.WriteHeader(503)
+						return
+					}
+				}
+				if state.deny.Load() && !strings.HasPrefix(info.Title, "Draft:") {
 					w.WriteHeader(503)
 					return
 				}
 				mr.Title = info.Title
 				mr.Draft = strings.HasPrefix(mr.Title, "Draft:")
-				draft.Store(mr.Draft)
+				state.draft.Store(mr.Draft)
 				recalculating = !mr.Draft
 				mr.MergeStatus = "mergeable"
 				if mr.Draft {
 					mr.MergeStatus = "draft_status"
 				}
+			}
+			if state.merged.Load() {
+				merged := mr
+				merged.State = "merged"
+				_ = enc.Encode(merged)
+				return
 			}
 			if recalculating && r.Method == "GET" {
 				temp := mr
@@ -224,6 +257,12 @@ func fixtureProject(t *testing.T, checkout string, deny *atomic.Bool, draft *ato
 				return
 			}
 			_ = enc.Encode(mr)
+		case path == "/projects/42/merge_requests/7/discussions":
+			if state.comment.Load() {
+				fmt.Fprintf(w, `[{"id":"thread","notes":[{"id":11,"author":{"id":17},"body":"/zavod fix %s fixture_postreview"}]}]`, mr.SHA)
+			} else {
+				fmt.Fprint(w, "[]")
+			}
 		case path == "/projects/42/merge_requests/7/pipelines":
 			_ = enc.Encode([]publication.Pipeline{pipeline})
 		case path == "/projects/42/pipelines/1":
@@ -247,16 +286,16 @@ func TestWorkspaceReleaseCompensatesPartialReady(t *testing.T) {
 	t.Setenv("WS_TOKEN", "workspace-test-secret")
 	in := newWorkspace(t)
 	in.Publish = true
-	var deny, draft [2]atomic.Bool
-	deny[0].Store(true)
+	var servers [2]workspaceRemote
+	servers[0].deny.Store(true)
 	for i := range 2 {
 		p := profile(t)
-		p.GitLab = &contract.GitLab{BaseURL: fixtureProject(t, in.Components[i].Repo, &deny[i], &draft[i]), ProjectID: 42, AuthEnv: "WS_TOKEN", TargetBranch: "main", PipelineKind: "branch", TargetPolicy: "require_same_target", RequiredJobs: []string{"unit"}}
+		p.GitLab = &contract.GitLab{BaseURL: fixtureProject(t, in.Components[i].Repo, &servers[i]), ProjectID: 42, AuthEnv: "WS_TOKEN", TargetBranch: "main", PipelineKind: "branch", TargetPolicy: "require_same_target", RequiredJobs: []string{"unit"}}
 		in.Components[i].Profile = profileFile(t, p)
 	}
 	db, id := startWorkspace(t, ctx, in)
 	b, r := awaitGroup(t, ctx, db, id, "attention_required")
-	if !draft[0].Load() || !draft[1].Load() || !b.Paused || !strings.Contains(b.Workspace.Message, "503") {
+	if !servers[0].draft.Load() || !servers[1].draft.Load() || !b.Paused || !strings.Contains(b.Workspace.Message, "503") {
 		t.Fatalf("not compensated %s", b.Workspace.Message)
 	}
 	for _, node := range r {
@@ -264,13 +303,13 @@ func TestWorkspaceReleaseCompensatesPartialReady(t *testing.T) {
 			t.Fatal("premature delivery")
 		}
 	}
-	deny[0].Store(false)
+	servers[0].deny.Store(false)
 	if _, err := db.ApplyBatch(ctx, id, contract.Action{OperationID: contract.ID(), ExpectedRevision: b.Revision, Action: "resume"}); err != nil {
 		t.Fatal(err)
 	}
 	_, r = awaitGroup(t, ctx, db, id, "delivered")
 	for i, node := range r {
-		if draft[i].Load() || node.Status != "delivered" || !node.Publication.Ready || node.Publication.ReadyPending {
+		if servers[i].draft.Load() || node.Status != "delivered" || !node.Publication.Ready || node.Publication.ReadyPending {
 			t.Fatal(node.Status, node.Publication)
 		}
 	}

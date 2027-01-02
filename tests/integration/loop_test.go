@@ -124,11 +124,12 @@ func TestReviewLoopRegression(t *testing.T){if Value()!=1{t.Fatal("REVIEWLOOP_EX
 		for name, c := range spec.Components {
 			citations = append(citations, map[string]any{"name": name, "candidate": c.Candidate, "path": "implemented.txt", "line": 1, "reason": "Both callers use the same format"})
 		}
-		blockers := []string{}
-		if strings.Contains(string(prompt), "fixture_incompatible") {
-			blockers = append(blockers, "incompatible API")
+		blockers := []any{}
+		third, _ := os.ReadFile(filepath.Join(root, "other", "implemented.txt"))
+		if strings.Contains(string(prompt), "fixture_incompatible") && string(third) != "done\n\n" {
+			blockers = append(blockers, map[string]any{"description": "incompatible API", "components": []string{"api", "web"}})
 		}
-		result = map[string]any{"target_version": target, "assessment": "checked consumer and producer", "components": citations, "blockers": blockers}
+		result = map[string]any{"target_version": target, "assessment": "checked consumer and producer", "components": citations, "blockers": blockers, "resolutions": []any{}}
 	case "planner":
 		plan := "Добавить implemented.txt и проверить его содержимое."
 		if strings.Contains(string(prompt), "fixture_plan_path") {
